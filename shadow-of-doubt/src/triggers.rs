@@ -44,11 +44,18 @@ pub struct TriggerZone {
     pub cond: Cond,
     pub actions: Vec<TriggerAction>,
     pub fired: bool,
+    /// Index of another trigger that must have fired before this one is armed.
+    pub after: Option<usize>,
 }
 
 impl TriggerZone {
     pub fn new(rect: Rect, cond: Cond, actions: Vec<TriggerAction>) -> Self {
-        Self { rect, cond, actions, fired: false }
+        Self { rect, cond, actions, fired: false, after: None }
+    }
+
+    pub fn after(mut self, index: usize) -> Self {
+        self.after = Some(index);
+        self
     }
 }
 
@@ -57,7 +64,8 @@ pub fn process(w: &mut World, jumped: bool) {
     let touching_door = w.level.door.touches(body);
     let mut pending = Vec::new();
 
-    for t in w.level.triggers.iter_mut().filter(|t| !t.fired) {
+    let fired: Vec<bool> = w.level.triggers.iter().map(|t| t.fired).collect();
+    for t in w.level.triggers.iter_mut().filter(|t| !t.fired && t.after.is_none_or(|i| fired[i])) {
         let hit = match t.cond {
             Cond::Enter => hits(&t.rect, &body),
             Cond::JumpIn => jumped && hits(&t.rect, &body),
@@ -70,6 +78,7 @@ pub fn process(w: &mut World, jumped: bool) {
         }
     }
 
+    w.trap_fired |= !pending.is_empty();
     for a in pending {
         apply(w, a);
     }

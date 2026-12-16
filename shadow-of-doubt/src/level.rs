@@ -2,11 +2,13 @@
 
 use macroquad::math::{vec2, Rect, Vec2};
 
+use crate::difficulty::{Rules, Tier};
+use crate::levels_extra as extra;
 use crate::player::{hits, Input, Player, SIZE};
 use crate::triggers::{self, Cond, TriggerAction as A, TriggerZone as Zone};
 
 pub const DT: f32 = 1.0 / 60.0;
-pub const LEVEL_COUNT: usize = 8;
+pub const LEVEL_COUNT: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Waypoint {
@@ -37,15 +39,15 @@ impl Motion {
     }
 
     /// Advances along the path and returns the displacement for this step.
-    fn step(&mut self, rect: &mut Rect) -> Vec2 {
+    fn step(&mut self, rect: &mut Rect, dt: f32) -> Vec2 {
         let Some(wp) = self.path.get(self.index) else { return Vec2::ZERO };
         if self.wait > 0.0 {
-            self.wait -= DT;
+            self.wait -= dt;
             return Vec2::ZERO;
         }
-        self.speed += wp.accel * DT;
+        self.speed += wp.accel * dt;
         let to_go = wp.to - rect.point();
-        let max = self.speed * DT;
+        let max = self.speed * dt;
         let delta = if to_go.length() <= max {
             self.index += 1;
             if let Some(next) = self.path.get(self.index) {
@@ -74,6 +76,7 @@ pub enum Dir {
     Up,
     Down,
     Left,
+    Right,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +97,7 @@ impl Spikes {
             Dir::Up => Rect::new(r.x + 3.0, r.y + r.h * 0.3, r.w - 6.0, r.h * 0.7),
             Dir::Down => Rect::new(r.x + 3.0, r.y, r.w - 6.0, r.h * 0.7),
             Dir::Left => Rect::new(r.x + r.w * 0.2, r.y, r.w * 0.8, r.h),
+            Dir::Right => Rect::new(r.x, r.y, r.w - 20.0, r.h),
         }
     }
 }
@@ -101,6 +105,7 @@ impl Spikes {
 #[derive(Clone, Debug)]
 pub enum HazardLook {
     Crusher,
+    Stone,
     HudText(String),
     SawText(String),
 }
@@ -170,8 +175,24 @@ pub enum Outcome {
     Won,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Spikes,
+    Fall,
+    Crushed,
+    Object,
+    TimeUp,
+    GaveUp,
+}
+
 #[derive(Clone)]
 pub struct World {
+    pub rules: Rules,
+    pub cause: Option<Cause>,
+    pub time_limit: Option<f32>,
+    /// Set by the sim, drained by the game loop (for sound effects).
+    pub jumped: bool,
+    pub trap_fired: bool,
     pub level: Level,
     pub player: Player,
     pub outcome: Outcome,
@@ -181,10 +202,27 @@ pub struct World {
 }
 
 impl World {
-    pub fn new(index: usize, deaths: u32) -> Self {
+    pub fn new(index: usize, deaths: u32, tier: Tier) -> Self {
         let level = build(index, deaths);
-        let player = Player::new(level.spawn);
-        Self { level, player, outcome: Outcome::Playing, time: 0.0, rumble: 0.0 }
+        let rules = tier.rules();
+        let player = Player::new(level.spawn, &rules);
+        Self {
+            time_limit: rules.time_limited.then_some(TIME_LIMITS[index]),
+            rules,
+            cause: None,
+            jumped: false,
+            trap_fired: false,
+            level,
+            player,
+            outcome: Outcome::Playing,
+            time: 0.0,
+            rumble: 0.0,
+        }
+    }
+
+    fn kill(&mut self, cause: Cause) {
+        self.outcome = Outcome::Dead;
+        self.cause.get_or_insert(cause);
     }
 
     /// Advance the simulation by exactly one fixed timestep.
@@ -193,12 +231,13 @@ impl World {
             return;
         }
         self.time += DT;
+        let trap_dt = DT * self.rules.trap_speed;
 
         // 1. Moving platforms: carry riders, shove anyone in the way.
         for i in 0..self.level.platforms.len() {
             let p = &mut self.level.platforms[i];
             let id = p.id;
-            let delta = p.motion.step(&mut p.rect);
+            let delta = p.motion.step(&mut p.rect, trap_dt);
             if delta == Vec2::ZERO {
                 continue;
             }
@@ -219,13 +258,14 @@ impl World {
                 q.rect.intersect(body).is_some_and(|o| o.w > 4.0 && o.h > 4.0)
             });
             if squashed {
-                self.outcome = Outcome::Dead;
+                self.kill(Cause::Crushed);
                 return;
             }
         }
 
         // 2. Player.
         let jumped = self.player.update(input, &self.level.platforms);
+        self.jumped |= jumped;
 
         // 3. Traps.
         triggers::process(self, jumped);
@@ -233,13 +273,14 @@ impl World {
         // 4. Hazards, spikes, scenery.
         let body = self.player.rect();
         let mut solidified = Vec::new();
+        let mut killed = None;
         for h in self.level.moving_hazards.iter_mut().filter(|h| h.active) {
-            h.motion.step(&mut h.rect);
-            h.arming = (h.arming - DT).max(0.0);
+            h.motion.step(&mut h.rect, trap_dt);
+            h.arming = (h.arming - trap_dt).max(0.0);
             let done = h.motion.index >= h.motion.path.len();
             let hit = Rect::new(h.rect.x + 4.0, h.rect.y + 4.0, h.rect.w - 8.0, h.rect.h - 6.0);
             if h.arming <= 0.0 && hits(&hit, &body) {
-                self.outcome = Outcome::Dead;
+                killed = Some(if matches!(h.look, HazardLook::Crusher) { Cause::Crushed } else { Cause::Object });
             }
             if done && h.solidify {
                 h.active = false;
@@ -251,14 +292,17 @@ impl World {
 
         for s in self.level.spikes.iter_mut().filter(|s| s.active) {
             if s.delay > 0.0 {
-                s.delay -= DT;
+                s.delay -= trap_dt;
             } else {
-                s.rect.x += s.vel.x * DT;
-                s.rect.y += s.vel.y * DT;
+                s.rect.x += s.vel.x * trap_dt;
+                s.rect.y += s.vel.y * trap_dt;
             }
             if hits(&s.hitbox(), &body) {
-                self.outcome = Outcome::Dead;
+                killed = Some(Cause::Spikes);
             }
+        }
+        if let Some(c) = killed {
+            self.kill(c);
         }
 
         for f in self.level.fake_elements.iter_mut().filter(|f| f.revealed) {
@@ -284,11 +328,14 @@ impl World {
 
         // 6. Outcome.
         if self.player.pos.y > 640.0 || self.player.pos.y < -200.0 {
-            self.outcome = Outcome::Dead;
+            self.kill(Cause::Fall);
         }
         let trap_door = self.level.triggers.iter().any(|t| t.cond == Cond::TouchDoor && !t.fired);
         if self.outcome == Outcome::Playing && !trap_door && self.level.door.touches(body) {
             self.outcome = Outcome::Won;
+        }
+        if self.outcome == Outcome::Playing && self.time_limit.is_some_and(|t| self.time >= t) {
+            self.kill(Cause::TimeUp);
         }
     }
 }
@@ -297,19 +344,19 @@ impl World {
 // Level construction helpers
 // ---------------------------------------------------------------------------
 
-fn solid(id: &'static str, x: f32, y: f32, w: f32, h: f32) -> Platform {
+pub fn solid(id: &'static str, x: f32, y: f32, w: f32, h: f32) -> Platform {
     Platform { id, rect: Rect::new(x, y, w, h), motion: Motion::default() }
 }
 
-fn ground(x: f32, y: f32, w: f32) -> Platform {
+pub fn ground(x: f32, y: f32, w: f32) -> Platform {
     solid("", x, y, w, 400.0)
 }
 
-fn spikes(x: f32, y: f32, w: f32, h: f32, dir: Dir) -> Spikes {
+pub fn spikes(x: f32, y: f32, w: f32, h: f32, dir: Dir) -> Spikes {
     Spikes { id: "", rect: Rect::new(x, y, w, h), dir, active: true, delay: 0.0, vel: Vec2::ZERO }
 }
 
-fn hazard(id: &'static str, rect: Rect, look: HazardLook, solidify: bool) -> Hazard {
+pub fn hazard(id: &'static str, rect: Rect, look: HazardLook, solidify: bool) -> Hazard {
     Hazard {
         id,
         rect,
@@ -322,15 +369,15 @@ fn hazard(id: &'static str, rect: Rect, look: HazardLook, solidify: bool) -> Haz
     }
 }
 
-fn door(x: f32, floor_y: f32) -> Door {
+pub fn door(x: f32, floor_y: f32) -> Door {
     Door { rect: Rect::new(x, floor_y - 74.0, 46.0, 74.0), target: None, speed: 0.0, upside_down: false, walk: 0.0 }
 }
 
-fn wp(delay: f32, x: f32, y: f32, speed: f32, accel: f32) -> Waypoint {
+pub fn wp(delay: f32, x: f32, y: f32, speed: f32, accel: f32) -> Waypoint {
     Waypoint { delay, to: vec2(x, y), speed, accel }
 }
 
-fn empty(name: &'static str, width: f32, spawn: Vec2, door: Door) -> Level {
+pub fn empty(name: &'static str, width: f32, spawn: Vec2, door: Door) -> Level {
     Level {
         name,
         width,
@@ -353,9 +400,20 @@ pub fn build(index: usize, deaths: u32) -> Level {
         4 => helpful_bridge(),
         5 => false_salvation(),
         6 => gravitys_betrayal(),
-        _ => finale(deaths),
+        7 => finale(deaths),
+        8 => extra::keep_moving(),
+        9 => extra::deja_vu(),
+        10 => extra::going_up(),
+        11 => extra::personal_space(),
+        12 => extra::rain_check(),
+        13 => extra::left_is_right(),
+        14 => extra::upside_downer(),
+        _ => extra::trust_issues(),
     }
 }
+
+/// Nightmare-only countdown for each level, in seconds.
+pub const TIME_LIMITS: [f32; LEVEL_COUNT] = [9.0, 13.0, 10.0, 10.0, 13.0, 17.0, 11.0, 13.0, 9.0, 9.0, 11.0, 14.0, 14.0, 14.0, 13.0, 22.0];
 
 // ---------------------------------------------------------------------------
 // The levels

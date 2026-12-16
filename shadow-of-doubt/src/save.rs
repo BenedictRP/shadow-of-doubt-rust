@@ -1,0 +1,204 @@
+//! Persistence: `profile.json` (settings, best times, unlocks) and `savegame.json` (one run).
+//! Nothing in here panics on bad input; every failure comes back as a message for the UI.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::difficulty::Tier;
+use crate::level::{Outcome, World};
+use crate::player::Input;
+
+const SAVE_VERSION: u32 = 1;
+const PROFILE_VERSION: u32 = 1;
+
+pub fn data_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("SHADOW_DATA_DIR") {
+        return p.into();
+    }
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("shadow-of-doubt")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub master: u8,
+    pub sfx: u8,
+    pub music: u8,
+    pub muted: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { master: 8, sfx: 8, music: 6, muted: false }
+    }
+}
+
+impl Settings {
+    fn gain(&self, channel: u8) -> f32 {
+        if self.muted {
+            return 0.0;
+        }
+        self.master.min(10) as f32 / 10.0 * channel.min(10) as f32 / 10.0
+    }
+    pub fn sfx_gain(&self) -> f32 {
+        self.gain(self.sfx)
+    }
+    pub fn music_gain(&self) -> f32 {
+        self.gain(self.music)
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub version: u32,
+    pub settings: Settings,
+    /// "HARD/L14" -> best clear of that level, "HARD/run" -> best full run. Seconds.
+    pub bests: BTreeMap<String, f64>,
+    pub cleared: Vec<Tier>,
+}
+
+impl Profile {
+    pub fn level_key(tier: Tier, level: usize) -> String {
+        format!("{}/L{}", tier.name(), level + 1)
+    }
+    pub fn run_key(tier: Tier) -> String {
+        format!("{}/run", tier.name())
+    }
+    pub fn unlocked(&self, tier: Tier) -> bool {
+        tier != Tier::Nightmare || self.cleared.contains(&Tier::Hard)
+    }
+    /// Records `secs` if it beats the stored best. Returns true if it did.
+    pub fn submit(&mut self, key: String, secs: f64) -> bool {
+        match self.bests.get(&key) {
+            Some(&old) if old <= secs => false,
+            _ => {
+                self.bests.insert(key, secs);
+                true
+            }
+        }
+    }
+
+    pub fn load(dir: &Path) -> (Self, Option<String>) {
+        let path = dir.join("profile.json");
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match read_json::<Profile>(&path) {
+            Ok(p) if p.version <= PROFILE_VERSION => (p, None),
+            _ => {
+                let _ = fs::rename(&path, dir.join("profile.broken.json"));
+                (Self::default(), Some("Settings file was unreadable. Using defaults (old file kept as profile.broken.json).".into()))
+            }
+        }
+    }
+
+    pub fn save(&mut self, dir: &Path) -> Result<(), String> {
+        self.version = PROFILE_VERSION;
+        write_json(&dir.join("profile.json"), self)
+    }
+}
+
+/// A saved run. The level in progress is stored as its input history: the simulation
+/// is deterministic, so replaying it restores the player and every trap exactly.
+#[derive(Serialize, Deserialize)]
+pub struct RunSave {
+    pub version: u32,
+    pub tier: Tier,
+    pub level: usize,
+    pub deaths: u32,
+    pub run_time: f64,
+    pub level_deaths: Vec<u32>,
+    /// Death count when this attempt began (level 8 prints it into the world).
+    pub attempt_deaths: u32,
+    /// Run-length encoded inputs: (bits, frames).
+    pub inputs: Vec<(u8, u32)>,
+    pub player: (f32, f32),
+}
+
+pub fn pack(i: Input) -> u8 {
+    i.left as u8 | (i.right as u8) << 1 | (i.jump_held as u8) << 2 | (i.jump_pressed as u8) << 3
+}
+
+fn unpack(b: u8) -> Input {
+    Input { left: b & 1 != 0, right: b & 2 != 0, jump_held: b & 4 != 0, jump_pressed: b & 8 != 0 }
+}
+
+pub fn record(log: &mut Vec<(u8, u32)>, i: Input) {
+    let b = pack(i);
+    match log.last_mut() {
+        Some((last, n)) if *last == b => *n += 1,
+        _ => log.push((b, 1)),
+    }
+}
+
+impl RunSave {
+    pub fn write(&mut self, dir: &Path) -> Result<(), String> {
+        self.version = SAVE_VERSION;
+        write_json(&dir.join("savegame.json"), self)
+    }
+
+    pub fn read(dir: &Path) -> Result<RunSave, String> {
+        let path = dir.join("savegame.json");
+        if !path.exists() {
+            return Err("No save file yet. Pause during a run and pick Save Game.".into());
+        }
+        let text = fs::read_to_string(&path).map_err(|e| format!("Couldn't read the save file: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "That save file is corrupted. Start a new run and save over it.".to_string())?;
+        match value.get("version").and_then(|v| v.as_u64()) {
+            Some(v) if v == SAVE_VERSION as u64 => {}
+            Some(v) => return Err(format!("That save is from a different version of the game (save v{v}, game v{SAVE_VERSION}).")),
+            None => return Err("That save file is corrupted (no version number).".into()),
+        }
+        let s: RunSave = serde_json::from_value(value).map_err(|_| "That save file is corrupted (bad fields).".to_string())?;
+        let frames: u64 = s.inputs.iter().map(|&(_, n)| n as u64).sum();
+        if !s.tier.levels().contains(&s.level)
+            || s.level_deaths.len() != s.tier.levels().len()
+            || !s.run_time.is_finite()
+            || s.run_time < 0.0
+            || frames > 60 * 60 * 60
+        {
+            return Err("That save file is corrupted (impossible values).".into());
+        }
+        Ok(s)
+    }
+
+    /// Rebuild the world by replaying the attempt. `None` if it no longer lines up
+    /// (for example, the level was edited since the save was made).
+    pub fn replay(&self) -> Option<World> {
+        let mut w = World::new(self.level, self.attempt_deaths, self.tier);
+        for &(bits, n) in &self.inputs {
+            for _ in 0..n {
+                if w.outcome != Outcome::Playing {
+                    return None;
+                }
+                w.step(unpack(bits));
+            }
+        }
+        let p = w.player.pos;
+        let same = (p.x - self.player.0).abs() < 1.0 && (p.y - self.player.1).abs() < 1.0;
+        (same && w.outcome == Outcome::Playing).then_some(w)
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+/// Write to a temp file first, then rename, so a crash mid-write can't eat the old save.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let run = || -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+        fs::rename(&tmp, path)
+    };
+    run().map_err(|e| e.to_string())
+}

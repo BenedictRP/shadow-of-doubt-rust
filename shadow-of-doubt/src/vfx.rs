@@ -270,7 +270,19 @@ impl Vfx {
         door(&l.door, self.time);
 
         for s in l.spikes.iter().filter(|s| s.active) {
-            if s.dir == Dir::Left {
+            if s.dir == Dir::Right {
+                let teeth = 34.0;
+                let edge = s.rect.right();
+                draw_rectangle(s.rect.x, s.rect.y, s.rect.w - teeth, s.rect.h, FG);
+                let mut y = 0.0;
+                let mut i = 0.0;
+                while y < 430.0 {
+                    let jut = (self.time * 6.0 + i * 1.7).sin() * 5.0;
+                    draw_triangle(vec2(edge - teeth, y), vec2(edge - teeth, y + 28.0), vec2(edge + jut, y + 14.0), FG);
+                    y += 28.0;
+                    i += 1.0;
+                }
+            } else if s.dir == Dir::Left {
                 // A wall of thorns: teeth on the leading edge, solid darkness behind.
                 let teeth = 34.0;
                 draw_rectangle(s.rect.x + teeth, s.rect.y, s.rect.w - teeth, s.rect.h, FG);
@@ -304,6 +316,18 @@ impl Vfx {
                             draw_triangle(vec2(x, h.rect.bottom() - 6.0), vec2(x + 32.0, h.rect.bottom() - 6.0), vec2(x + 16.0, h.rect.bottom() + 4.0), FG);
                             x += 32.0;
                         }
+                    }
+                }
+                HazardLook::Stone => {
+                    let landed = l.platforms.iter().any(|p| p.id == h.id);
+                    if !landed {
+                        let top = 50.0;
+                        for x in [h.rect.x + 14.0, h.rect.right() - 16.0] {
+                            if !h.active || h.arming > 0.0 || h.rect.y <= top + 1.0 {
+                                draw_rectangle(x, top, 2.0, h.rect.y - top, FG);
+                            }
+                        }
+                        stone(h.rect);
                     }
                 }
                 HazardLook::HudText(text) => {

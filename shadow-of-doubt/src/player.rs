@@ -2,6 +2,7 @@
 
 use macroquad::math::{vec2, Rect, Vec2};
 
+use crate::difficulty::Rules;
 use crate::level::{Platform, DT};
 
 /// Strict AABB test. macroquad's `Rect::overlaps` counts touching edges as a hit,
@@ -18,8 +19,6 @@ const GRAVITY: f32 = 1800.0;
 const JUMP_SPEED: f32 = 620.0;
 const JUMP_CUT: f32 = 0.45;
 const MAX_FALL: f32 = 900.0;
-const COYOTE_TIME: f32 = 0.10;
-const BUFFER_TIME: f32 = 0.10;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Input {
@@ -42,10 +41,12 @@ pub struct Player {
     pub buffer: f32,
     pub jumping: bool,
     pub facing: f32,
+    pub coyote_time: f32,
+    pub buffer_time: f32,
 }
 
 impl Player {
-    pub fn new(pos: Vec2) -> Self {
+    pub fn new(pos: Vec2, rules: &Rules) -> Self {
         Self {
             pos,
             vel: Vec2::ZERO,
@@ -57,6 +58,8 @@ impl Player {
             buffer: 0.0,
             jumping: false,
             facing: 1.0,
+            coyote_time: rules.coyote,
+            buffer_time: rules.buffer,
         }
     }
 
@@ -79,8 +82,8 @@ impl Player {
         let dv = accel * DT;
         self.vel.x += (target - self.vel.x).clamp(-dv, dv);
 
-        self.coyote = if self.grounded { COYOTE_TIME } else { self.coyote - DT };
-        self.buffer = if input.jump_pressed { BUFFER_TIME } else { self.buffer - DT };
+        self.coyote = if self.grounded { self.coyote_time } else { self.coyote - DT };
+        self.buffer = if input.jump_pressed { self.buffer_time } else { self.buffer - DT };
 
         let mut jumped = false;
         if self.buffer > 0.0 && self.coyote > 0.0 {
