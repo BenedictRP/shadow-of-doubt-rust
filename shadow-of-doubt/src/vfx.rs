@@ -1,0 +1,461 @@
+//! Everything you can see. All art is procedural: shapes plus a few textures generated at startup.
+
+use macroquad::prelude::*;
+use macroquad::rand::gen_range;
+
+use crate::level::{Dir, FakeLook, HazardLook, World};
+use crate::player::SIZE;
+
+pub const VW: f32 = 960.0;
+pub const VH: f32 = 540.0;
+
+pub const FG: Color = Color::new(0.0196, 0.0196, 0.0275, 1.0); // #050507
+pub const MID: Color = Color::new(0.0784, 0.0824, 0.098, 1.0); // #141519
+pub const FOG: Color = Color::new(0.1647, 0.1765, 0.204, 1.0); // #2A2D34
+pub const DEEP: Color = Color::new(0.0667, 0.0706, 0.0863, 1.0); // #111216
+
+fn alpha(c: Color, a: f32) -> Color {
+    Color::new(c.r, c.g, c.b, a)
+}
+
+fn gradient_texture(f: impl Fn(f32) -> f32) -> Texture2D {
+    const N: u16 = 256;
+    let mut px = Vec::with_capacity(N as usize * N as usize * 4);
+    for y in 0..N {
+        for x in 0..N {
+            let p = vec2(x as f32 + 0.5, y as f32 + 0.5) / N as f32 * 2.0 - vec2(1.0, 1.0);
+            let a = f(p.length()).clamp(0.0, 1.0);
+            px.extend_from_slice(&[255, 255, 255, (a * 255.0) as u8]);
+        }
+    }
+    let t = Texture2D::from_rgba8(N, N, &px);
+    t.set_filter(FilterMode::Linear);
+    t
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn hash(n: f32) -> f32 {
+    ((n * 12.9898).sin() * 43758.547).rem_euclid(1.0)
+}
+
+struct Dust {
+    pos: Vec2,
+    vel: Vec2,
+    size: f32,
+    phase: f32,
+    depth: f32,
+}
+
+struct Splat {
+    pos: Vec2,
+    vel: Vec2,
+    size: f32,
+    life: f32,
+}
+
+pub struct Vfx {
+    glow: Texture2D,
+    vignette: Texture2D,
+    grain: Vec<Texture2D>,
+    dust: Vec<Dust>,
+    splats: Vec<Splat>,
+    scarf: Vec<Vec2>,
+    eye: Vec2,
+    pub shake: f32,
+    pub time: f32,
+}
+
+impl Vfx {
+    pub fn new() -> Self {
+        let grain = (0..6)
+            .map(|_| {
+                let mut px = Vec::with_capacity(256 * 256 * 4);
+                for _ in 0..256 * 256 {
+                    let v = if gen_range(0, 2) == 0 { 0 } else { 255 };
+                    px.extend_from_slice(&[v, v, v, gen_range(0u8, 22u8)]);
+                }
+                Texture2D::from_rgba8(256, 256, &px)
+            })
+            .collect();
+        let dust = (0..110)
+            .map(|_| Dust {
+                pos: vec2(gen_range(0.0, VW), gen_range(0.0, VH)),
+                vel: vec2(gen_range(-14.0, -3.0), gen_range(3.0, 16.0)),
+                size: gen_range(0.8, 2.4),
+                phase: gen_range(0.0, 6.28),
+                depth: gen_range(0.05, 0.4),
+            })
+            .collect();
+        Self {
+            glow: gradient_texture(|d| (1.0 - d).max(0.0).powf(2.0)),
+            vignette: gradient_texture(|d| smoothstep(0.55, 1.35, d)),
+            grain,
+            dust,
+            splats: Vec::new(),
+            scarf: vec![Vec2::ZERO; 9],
+            eye: Vec2::ZERO,
+            shake: 0.0,
+            time: 0.0,
+        }
+    }
+
+    pub fn reset_player(&mut self, w: &World) {
+        let c = w.player.center();
+        self.scarf.iter_mut().for_each(|p| *p = c);
+        self.eye = Vec2::ZERO;
+    }
+
+    pub fn splatter(&mut self, at: Vec2) {
+        for _ in 0..70 {
+            let ang = gen_range(0.0, std::f32::consts::TAU);
+            let sp = gen_range(40.0, 430.0);
+            self.splats.push(Splat {
+                pos: at,
+                vel: vec2(ang.cos(), ang.sin()) * sp,
+                size: gen_range(2.0, 7.5),
+                life: gen_range(0.35, 1.0),
+            });
+        }
+    }
+
+    pub fn update(&mut self, dt: f32, w: Option<&World>) {
+        self.time += dt;
+        self.shake = (self.shake - dt).max(0.0);
+        for d in &mut self.dust {
+            d.pos += (d.vel + vec2((self.time + d.phase).sin() * 9.0, 0.0)) * dt;
+            d.pos.x = d.pos.x.rem_euclid(VW);
+            d.pos.y = d.pos.y.rem_euclid(VH);
+        }
+        for s in &mut self.splats {
+            s.vel.y += 900.0 * dt;
+            s.vel *= 1.0 - 2.0 * dt;
+            s.pos += s.vel * dt;
+            s.life -= dt;
+        }
+        self.splats.retain(|s| s.life > 0.0);
+
+        if let Some(w) = w {
+            let p = &w.player;
+            let target = vec2(
+                p.facing * 1.6 + (p.vel.x / 260.0) * 1.4,
+                (p.vel.y / 620.0).clamp(-1.0, 1.0) * 2.4,
+            );
+            self.eye = self.eye.lerp(target, 1.0 - (-14.0 * dt).exp());
+
+            let g = p.gravity_dir;
+            self.scarf[0] = p.center() + vec2(-p.facing * 4.0, -3.0 * g);
+            let k = 1.0 - (-28.0 * dt).exp();
+            for i in 1..self.scarf.len() {
+                let wave = (self.time * 7.0 - i as f32 * 0.9).sin() * 1.6;
+                let want = self.scarf[i - 1] + vec2(-p.facing * 3.2, 1.8 * g + wave);
+                let mut next = self.scarf[i].lerp(want, k);
+                let off = next - self.scarf[i - 1];
+                if off.length() > 6.0 {
+                    next = self.scarf[i - 1] + off.normalize() * 6.0;
+                }
+                self.scarf[i] = next;
+            }
+        }
+    }
+
+    fn halo(&self, at: Vec2, radius: f32, a: f32) {
+        draw_texture_ex(
+            &self.glow,
+            at.x - radius,
+            at.y - radius,
+            Color::new(0.78, 0.82, 0.9, a),
+            DrawTextureParams { dest_size: Some(vec2(radius * 2.0, radius * 2.0)), ..Default::default() },
+        );
+    }
+
+    /// Fog, parallax ruins and dust. Drawn in screen (virtual) space.
+    pub fn background(&self, cam_x: f32) {
+        draw_rectangle(0.0, 0.0, VW, VH, DEEP);
+        draw_texture_ex(
+            &self.glow,
+            -VW * 0.35,
+            -VH * 0.75,
+            alpha(FOG, 1.0),
+            DrawTextureParams { dest_size: Some(vec2(VW * 1.7, VH * 2.5)), ..Default::default() },
+        );
+        draw_texture_ex(
+            &self.glow,
+            0.0,
+            -VH * 0.2,
+            alpha(FOG, 0.85),
+            DrawTextureParams { dest_size: Some(vec2(VW, VH * 1.4)), ..Default::default() },
+        );
+
+        for (layer, parallax, a) in [(0, 0.12, 0.38), (1, 0.28, 0.72)] {
+            let c = alpha(MID, a);
+            let spacing = if layer == 0 { 150.0 } else { 230.0 };
+            let offset = cam_x * parallax;
+            let first = (offset / spacing).floor() as i32 - 1;
+            for i in first..first + (VW / spacing) as i32 + 3 {
+                let seed = i as f32 + layer as f32 * 101.0;
+                let x = i as f32 * spacing - offset + hash(seed) * spacing * 0.6;
+                let h = 190.0 + hash(seed + 7.0) * 250.0;
+                if hash(seed + 3.0) < 0.6 {
+                    // Dead tree
+                    let tw = 7.0 + hash(seed + 5.0) * 12.0;
+                    let top = VH - h;
+                    draw_triangle(vec2(x - tw, VH), vec2(x + tw, VH), vec2(x, top), c);
+                    for b in 0..5 {
+                        let bs = seed + b as f32 * 13.0;
+                        let by = top + h * (0.12 + 0.13 * b as f32);
+                        let side = if b % 2 == 0 { -1.0 } else { 1.0 };
+                        let len = 35.0 + hash(bs) * 80.0;
+                        let tip = vec2(x + side * len, by - 25.0 - hash(bs + 1.0) * 55.0);
+                        draw_triangle(vec2(x, by), vec2(x, by + 13.0), tip, c);
+                    }
+                } else {
+                    // Broken column
+                    let cw = 38.0 + hash(seed + 9.0) * 55.0;
+                    let top = VH - h * 0.75;
+                    draw_rectangle(x, top, cw, VH - top, c);
+                    draw_triangle(vec2(x, top), vec2(x + cw, top), vec2(x + cw * 0.3, top - 40.0), c);
+                    draw_rectangle(x - 10.0, VH - 140.0, cw + 20.0, 140.0, c);
+                }
+            }
+        }
+
+        for d in &self.dust {
+            let x = (d.pos.x - cam_x * d.depth).rem_euclid(VW);
+            let a = 0.10 + 0.12 * (self.time * 0.8 + d.phase).sin().abs();
+            draw_circle(x, d.pos.y, d.size, Color::new(0.75, 0.77, 0.8, a));
+        }
+    }
+
+    /// The level itself. Drawn in world space.
+    pub fn world(&self, w: &World, alive: bool) {
+        let l = &w.level;
+        let pc = w.player.center();
+
+        let door_c = l.door.rect.center();
+        let pulse = 1.0 + (self.time * 2.0).sin() * 0.05;
+        self.halo(door_c, 175.0 * pulse, 0.30);
+        if alive {
+            self.halo(pc, 150.0, 0.25);
+        }
+
+        for f in &l.fake_elements {
+            match f.look {
+                FakeLook::Sign(text) => {
+                    let flicker = if hash((self.time * 9.0).floor()) < 0.07 { 0.35 } else { 1.0 };
+                    self.halo(f.rect.center(), 260.0, 0.22 * flicker);
+                    draw_rectangle(f.rect.x + 45.0, 120.0, 3.0, f.rect.y - 120.0, MID);
+                    draw_rectangle(f.rect.right() - 48.0, 120.0, 3.0, f.rect.y - 120.0, MID);
+                    draw_rectangle(f.rect.x, f.rect.y, f.rect.w, f.rect.h, MID);
+                    draw_rectangle_lines(f.rect.x, f.rect.y, f.rect.w, f.rect.h, 2.0, Color::new(0.7, 0.72, 0.76, 0.5 * flicker));
+                    let m = measure_text(text, None, 48, 1.0);
+                    draw_text(text, f.rect.x + (f.rect.w - m.width) * 0.5, f.rect.y + 48.0, 48.0, Color::new(0.93, 0.95, 1.0, 0.9 * flicker));
+                }
+                FakeLook::Spike => {
+                    // Identical to a real spike until it is revealed as mid-ground scenery.
+                    let c = Color::new(
+                        FG.r + (MID.r - FG.r) * f.fade,
+                        FG.g + (MID.g - FG.g) * f.fade,
+                        FG.b + (MID.b - FG.b) * f.fade,
+                        1.0 - 0.45 * f.fade,
+                    );
+                    spike_row(f.rect, Dir::Up, c);
+                }
+            }
+        }
+
+        door(&l.door, self.time);
+
+        for s in l.spikes.iter().filter(|s| s.active) {
+            if s.dir == Dir::Left {
+                // A wall of thorns: teeth on the leading edge, solid darkness behind.
+                let teeth = 34.0;
+                draw_rectangle(s.rect.x + teeth, s.rect.y, s.rect.w - teeth, s.rect.h, FG);
+                let mut y = 0.0;
+                let mut i = 0.0;
+                while y < 430.0 {
+                    let jut = (self.time * 6.0 + i * 1.7).sin() * 5.0;
+                    draw_triangle(vec2(s.rect.x + teeth, y), vec2(s.rect.x + teeth, y + 28.0), vec2(s.rect.x + jut, y + 14.0), FG);
+                    y += 28.0;
+                    i += 1.0;
+                }
+            } else {
+                spike_row(s.rect, s.dir, FG);
+            }
+        }
+
+        for p in &l.platforms {
+            if p.id == "deaths" {
+                continue;
+            }
+            stone(p.rect);
+        }
+
+        for h in &l.moving_hazards {
+            match &h.look {
+                HazardLook::Crusher => {
+                    stone(h.rect);
+                    if h.motion.moving() || h.rect.bottom() > 141.0 {
+                        let mut x = h.rect.x;
+                        while x < h.rect.right() - 1.0 {
+                            draw_triangle(vec2(x, h.rect.bottom() - 6.0), vec2(x + 32.0, h.rect.bottom() - 6.0), vec2(x + 16.0, h.rect.bottom() + 4.0), FG);
+                            x += 32.0;
+                        }
+                    }
+                }
+                HazardLook::HudText(text) => {
+                    let landed = l.platforms.iter().find(|p| p.id == h.id);
+                    if let Some(p) = landed {
+                        text_block(text, p.rect);
+                    } else if h.active && h.arming <= 0.0 {
+                        text_block(text, h.rect);
+                    }
+                }
+                HazardLook::SawText(text) => {
+                    if h.active && h.motion.moving() {
+                        for k in 0..2 {
+                            let cx = if k == 0 { h.rect.x } else { h.rect.right() };
+                            saw_blade(vec2(cx, h.rect.y + h.rect.h * 0.5), 23.0, -self.time * 14.0);
+                        }
+                        text_block(text, h.rect);
+                    }
+                }
+            }
+        }
+
+        if alive {
+            self.player(w);
+        }
+        for s in &self.splats {
+            draw_circle(s.pos.x, s.pos.y, s.size * s.life.min(1.0), FG);
+        }
+    }
+
+    fn player(&self, w: &World) {
+        let p = &w.player;
+        let g = p.gravity_dir;
+        let c = p.center();
+
+        for i in 1..self.scarf.len() {
+            let t = 1.0 - i as f32 / self.scarf.len() as f32;
+            let (a, b) = (self.scarf[i - 1], self.scarf[i]);
+            draw_line(a.x, a.y, b.x, b.y, 2.0 + 5.0 * t, alpha(FG, 0.45 + 0.5 * t));
+        }
+
+        let up = |dy: f32| c.y - dy * g;
+        let stride = if p.grounded && p.vel.x.abs() > 20.0 { (self.time * 14.0).sin() * 3.5 } else { 0.0 };
+        draw_line(c.x - 3.0, up(-6.0), c.x - 3.5 + stride, up(-SIZE.y * 0.5), 4.0, FG);
+        draw_line(c.x + 3.0, up(-6.0), c.x + 3.5 - stride, up(-SIZE.y * 0.5), 4.0, FG);
+        draw_circle(c.x, up(-4.0), 7.0, FG);
+        let head = vec2(c.x + p.facing, up(7.0));
+        draw_circle(head.x, head.y, 9.5, FG);
+
+        // Eyes. They stutter while the controls are inverted.
+        let mut glow = 1.0;
+        let mut jitter = Vec2::ZERO;
+        if p.inverted {
+            let n = hash((self.time * 11.0).floor());
+            glow = if n < 0.33 { 0.15 } else { 1.0 };
+            jitter = vec2(hash((self.time * 11.0).floor() + 4.0) * 2.0 - 1.0, 0.0);
+        }
+        let look = vec2(self.eye.x, self.eye.y) + jitter;
+        for side in [-3.4, 3.4] {
+            let e = head + vec2(side, -0.5 * g) + look;
+            self.halo(e, 8.0, 0.35 * glow);
+            draw_circle(e.x, e.y, 2.1, Color::new(1.0, 1.0, 1.0, glow));
+        }
+    }
+
+    /// Vignette and film grain, over everything. Screen (virtual) space.
+    pub fn overlay(&self) {
+        draw_texture_ex(
+            &self.vignette,
+            0.0,
+            0.0,
+            Color::new(0.0, 0.0, 0.0, 0.88),
+            DrawTextureParams { dest_size: Some(vec2(VW, VH)), ..Default::default() },
+        );
+        let frame = (self.time * 18.0) as usize;
+        let tex = &self.grain[frame % self.grain.len()];
+        let off = vec2(hash(frame as f32) * 256.0, hash(frame as f32 + 9.0) * 256.0);
+        let mut y = -off.y;
+        while y < VH {
+            let mut x = -off.x;
+            while x < VW {
+                draw_texture(tex, x.floor(), y.floor(), Color::new(1.0, 1.0, 1.0, 0.55));
+                x += 256.0;
+            }
+            y += 256.0;
+        }
+        let flicker = 0.015 + 0.02 * hash((self.time * 7.0).floor());
+        draw_rectangle(0.0, 0.0, VW, VH, Color::new(0.0, 0.0, 0.0, flicker));
+    }
+}
+
+fn stone(r: Rect) {
+    draw_rectangle(r.x, r.y, r.w, r.h, FG);
+}
+
+fn spike_row(r: Rect, dir: Dir, c: Color) {
+    let n = (r.w / 18.0).round().max(1.0);
+    let step = r.w / n;
+    let (base, tip) = if dir == Dir::Down { (r.y, r.bottom()) } else { (r.bottom(), r.y) };
+    for i in 0..n as i32 {
+        let x = r.x + i as f32 * step;
+        draw_triangle(vec2(x, base), vec2(x + step, base), vec2(x + step * 0.5, tip), c);
+    }
+}
+
+fn door(d: &crate::level::Door, time: f32) {
+    let mut r = d.rect;
+    let walking = d.target.is_some();
+    if walking {
+        r.y -= 16.0 + (d.walk * 22.0).sin().abs() * 5.0;
+        for (i, lx) in [r.x + 12.0, r.right() - 12.0].into_iter().enumerate() {
+            let swing = (d.walk * 22.0 + i as f32 * 3.14).sin() * 14.0;
+            let knee = vec2(lx + swing * 0.5 + 6.0, r.bottom() + 9.0);
+            let foot = vec2(lx + swing, d.rect.bottom());
+            draw_line(lx, r.bottom(), knee.x, knee.y, 5.0, FG);
+            draw_line(knee.x, knee.y, foot.x, foot.y, 5.0, FG);
+        }
+    }
+    let glow = 0.78 + (time * 2.3).sin() * 0.08;
+    let light = Color::new(0.82, 0.85, 0.9, glow);
+    let rad = r.w * 0.5;
+    let b = 6.0;
+    if d.upside_down {
+        draw_rectangle(r.x, r.y, r.w, r.h - rad, FG);
+        draw_circle(r.x + rad, r.bottom() - rad, rad, FG);
+        draw_rectangle(r.x + b, r.y, r.w - 2.0 * b, r.h - rad, light);
+        draw_circle(r.x + rad, r.bottom() - rad, rad - b, light);
+    } else {
+        draw_rectangle(r.x, r.y + rad, r.w, r.h - rad, FG);
+        draw_circle(r.x + rad, r.y + rad, rad, FG);
+        draw_rectangle(r.x + b, r.y + rad, r.w - 2.0 * b, r.h - rad, light);
+        draw_circle(r.x + rad, r.y + rad, rad - b, light);
+    }
+}
+
+fn text_block(text: &str, r: Rect) {
+    draw_rectangle(r.x, r.y, r.w, r.h, FG);
+    let mut size = (r.h * 1.15) as u16;
+    let mut m = measure_text(text, None, size, 1.0);
+    if m.width > r.w - 14.0 {
+        size = (size as f32 * (r.w - 14.0) / m.width) as u16;
+        m = measure_text(text, None, size, 1.0);
+    }
+    draw_text(text, r.x + (r.w - m.width) * 0.5, r.y + (r.h - m.height) * 0.5 + m.offset_y, size as f32, Color::new(0.8, 0.82, 0.86, 0.9));
+}
+
+fn saw_blade(c: Vec2, radius: f32, rot: f32) {
+    for i in 0..12 {
+        let a = rot + i as f32 / 12.0 * std::f32::consts::TAU;
+        let at = |ang: f32, r: f32| c + vec2(ang.cos(), ang.sin()) * r;
+        draw_triangle(at(a - 0.28, radius - 5.0), at(a + 0.28, radius - 5.0), at(a + 0.22, radius + 5.0), FG);
+    }
+    draw_circle(c.x, c.y, radius - 4.0, FG);
+    draw_circle(c.x, c.y, 4.0, MID);
+}
