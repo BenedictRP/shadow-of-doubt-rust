@@ -60,8 +60,9 @@ pub struct Profile {
     /// "HARD/L14" -> best clear of that level, "HARD/run" -> best full run. Seconds.
     pub bests: BTreeMap<String, f64>,
     pub cleared: Vec<Tier>,
-    /// What the Narrator calls you.
-    pub name: String,
+    /// What the Narrator calls you. Saved as `name` before v6, hence the alias.
+    #[serde(alias = "name")]
+    pub player_name: String,
     pub achievements: Vec<String>,
     pub lifetime_deaths: u32,
     /// Times each level has been beaten; feeds "traps that learn".
@@ -100,8 +101,8 @@ impl Profile {
             *mine = (*mine).max(n);
         }
         self.lifetime_deaths = self.lifetime_deaths.max(other.lifetime_deaths);
-        if self.name.is_empty() {
-            self.name = other.name.chars().take(20).collect();
+        if self.player_name.trim().is_empty() {
+            self.player_name = other.player_name.trim().chars().take(20).collect();
         }
     }
 

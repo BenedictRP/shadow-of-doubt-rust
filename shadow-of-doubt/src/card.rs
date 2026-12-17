@@ -13,7 +13,7 @@ pub fn draw(g: &Game) {
     let run = &g.run;
     draw_rectangle_lines(18.0, 18.0, VW - 36.0, VH - 36.0, 2.0, ink(0.25));
     centered("SHADOW OF DOUBT", 80.0, 44, ink(0.55));
-    let name = if g.profile.name.is_empty() { "somebody" } else { g.profile.name.as_str() };
+    let name = if g.profile.player_name.is_empty() { "somebody" } else { g.profile.player_name.as_str() };
     centered(&format!("{name} survived {}", run.tier.name()), 132.0, 30, ink(0.45));
     centered(s.rank, 232.0, 72, ink(0.97));
     centered(s.roast, 280.0, 29, ink(0.65));

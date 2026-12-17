@@ -162,7 +162,7 @@ impl Vfx {
         }
     }
 
-    fn halo(&self, at: Vec2, radius: f32, a: f32) {
+    pub fn halo(&self, at: Vec2, radius: f32, a: f32) {
         draw_texture_ex(
             &self.glow,
             at.x - radius,

@@ -85,6 +85,8 @@ struct Summary {
 struct Game {
     screen: Screen,
     cursor: usize,
+    /// Eases toward `cursor`, for animated menus.
+    cursor_anim: f32,
     /// Menu entry waiting for a second press to confirm.
     confirm: Option<usize>,
     run: Run,
@@ -115,6 +117,8 @@ struct Game {
     narrator: narrator::Narrator,
     /// Name being typed on the profile screen.
     typing: Option<String>,
+    /// The name prompt was opened by the game at launch; confirming it leads on to the title.
+    launch_prompt: bool,
     unlocked: Option<(&'static str, f32)>,
     /// Draw the result card this frame and save it.
     capture_card: bool,
@@ -147,9 +151,10 @@ impl Game {
     fn new() -> Self {
         let data_dir = save::data_dir();
         let (profile, warning) = Profile::load(&data_dir);
-        Self {
+        let mut game = Self {
             screen: Screen::Title,
             cursor: 0,
+            cursor_anim: 0.0,
             confirm: None,
             run: Run::new(Tier::Easy),
             world: World::new(0, 0, Tier::Easy, level::Variant::Original),
@@ -175,9 +180,22 @@ impl Game {
             quit: false,
             narrator: narrator::Narrator::new(),
             typing: None,
+            launch_prompt: false,
             unlocked: None,
             capture_card: false,
+        };
+        if game.profile.player_name.trim().is_empty() {
+            game.screen = Screen::Profile;
+            game.begin_typing();
+            game.launch_prompt = true;
         }
+        game
+    }
+
+    fn begin_typing(&mut self) {
+        // Drop characters typed while navigating menus, so they don't land in the name.
+        while get_char_pressed().is_some() {}
+        self.typing = Some(self.profile.player_name.clone());
     }
 
     fn award(&mut self, ids: &[&'static str]) {
@@ -207,10 +225,23 @@ impl Game {
             }
             if is_key_pressed(KeyCode::Escape) {
                 self.typing = None;
-            } else if is_key_pressed(KeyCode::Enter) {
-                self.profile.name = self.typing.take().unwrap_or_default().trim().to_string();
-                self.persist_profile();
                 self.click();
+                if std::mem::take(&mut self.launch_prompt) {
+                    self.go(Screen::Title);
+                }
+            } else if is_key_pressed(KeyCode::Enter) {
+                let entered = name.trim().to_string();
+                if entered.is_empty() {
+                    self.say(false, "Type a name first, or press Esc.");
+                } else {
+                    self.typing = None;
+                    self.profile.player_name = entered;
+                    self.persist_profile();
+                    self.click();
+                    if std::mem::take(&mut self.launch_prompt) {
+                        self.go(Screen::Title);
+                    }
+                }
             }
             return;
         }
@@ -220,10 +251,7 @@ impl Game {
             self.cursor = 2;
         } else if self.navigate(PROFILE_ITEMS.len()) {
             match self.cursor {
-                0 => {
-                    while get_char_pressed().is_some() {}
-                    self.typing = Some(self.profile.name.clone());
-                }
+                0 => self.begin_typing(),
                 1 => {
                     self.persist_profile();
                     let path = progress_file();
@@ -280,7 +308,7 @@ impl Game {
         self.run.index = index;
         self.run.variant = if self.run.snapped { Variant::Handmade } else { self.profile.variant_for(self.run.tier, index) };
         if first_attempt || (self.run.snapped && self.deaths_on_level() == 50) {
-            self.narrator.level_started(index, self.run.variant, true, &self.profile.name);
+            self.narrator.level_started(index, self.run.variant, true, &self.profile.player_name);
         }
         self.attempt_deaths = self.run.deaths;
         self.world = World::new(index, self.run.deaths, self.run.tier, self.run.variant);
@@ -319,7 +347,7 @@ impl Game {
         self.death_line = Some((roast::death_line(cause), 1.8));
         self.profile.lifetime_deaths += 1;
         let here = self.run.level_deaths[slot];
-        self.narrator.died(here, &self.profile.name);
+        self.narrator.died(here, &self.profile.player_name);
         if here >= 50 {
             self.run.snapped = true;
         }
@@ -340,7 +368,7 @@ impl Game {
     fn win_level(&mut self) {
         self.clearing = CLEAR_TIME;
         self.award(&achievements::for_clear(self.run.variant, self.deaths_on_level(), self.world.time));
-        self.narrator.won(&self.profile.name);
+        self.narrator.won(&self.profile.player_name);
         // Only the original layout counts for best times, so records stay comparable.
         if self.run.variant == Variant::Original {
             let key = Profile::level_key(self.run.tier, self.run.index);
@@ -463,6 +491,17 @@ impl Game {
         chosen
     }
 
+    /// The difficulty cards sit in a row, so Left/Right work as well as Up/Down.
+    fn pick_tier(&mut self) -> bool {
+        let n = Tier::ALL.len();
+        let step = pressed(&[KeyCode::Right, KeyCode::D]) as usize + pressed(&[KeyCode::Left, KeyCode::A]) as usize * (n - 1);
+        if step != 0 {
+            self.cursor = (self.cursor + step) % n;
+            self.click();
+        }
+        self.navigate(n)
+    }
+
     fn update(&mut self, dt: f32) {
         if let Some((_, _, t)) = &mut self.message {
             *t -= dt;
@@ -484,6 +523,7 @@ impl Game {
             self.persist_profile();
         }
 
+        self.cursor_anim += (self.cursor as f32 - self.cursor_anim) * (1.0 - (-14.0 * dt).exp());
         match self.screen {
             Screen::Title => {
                 if self.navigate(TITLE_ITEMS.len()) {
@@ -491,9 +531,15 @@ impl Game {
                         0 => {
                             self.go(Screen::Difficulty);
                             self.cursor = 1;
+                            self.cursor_anim = 1.0;
                         }
                         1 => self.load_game(),
-                        2 => self.go(Screen::Profile),
+                        2 => {
+                            self.go(Screen::Profile);
+                            if self.profile.player_name.trim().is_empty() {
+                                self.begin_typing();
+                            }
+                        }
                         3 => self.go(Screen::Achievements),
                         4 => self.go(Screen::Settings { from_pause: false }),
                         _ => self.quit = true,
@@ -504,7 +550,7 @@ impl Game {
                 if is_key_pressed(KeyCode::Escape) {
                     self.click();
                     self.go(Screen::Title);
-                } else if self.navigate(Tier::ALL.len()) {
+                } else if self.pick_tier() {
                     let tier = Tier::ALL[self.cursor];
                     if self.profile.unlocked(tier) {
                         self.start_run(tier);
@@ -629,7 +675,7 @@ impl Game {
         }
         self.run.time += dt as f64;
         let moving = down(&[KeyCode::A, KeyCode::D, KeyCode::Left, KeyCode::Right]) || down(&JUMP_KEYS);
-        self.narrator.update(dt, &self.world, moving, &self.profile.name);
+        self.narrator.update(dt, &self.world, moving, &self.profile.player_name);
 
         if self.dying > 0.0 {
             self.dying -= dt;

@@ -148,27 +148,145 @@ pub fn title(g: &Game) {
     centered("UP/DOWN choose     ENTER select     M mute", 520.0, 18, ink(0.22));
 }
 
+/// Outline of a gothic doorway: two straight jambs and two arcs meeting in a point.
+fn arch_points(x: f32, base: f32, w: f32, h: f32) -> Vec<Vec2> {
+    let rise = w * 0.866;
+    let spring = base - h + rise;
+    let mut p = vec![vec2(x, base)];
+    const N: usize = 14;
+    for k in 0..=N {
+        let a = std::f32::consts::PI + k as f32 / N as f32 * std::f32::consts::FRAC_PI_3;
+        p.push(vec2(x + w + a.cos() * w, spring + a.sin() * w));
+    }
+    for k in 1..=N {
+        let a = std::f32::consts::PI * 5.0 / 3.0 + k as f32 / N as f32 * std::f32::consts::FRAC_PI_3;
+        p.push(vec2(x + a.cos() * w, spring + a.sin() * w));
+    }
+    p.push(vec2(x + w, base));
+    p
+}
+
+fn fill(p: &[Vec2], c: Color) {
+    for i in 1..p.len() - 1 {
+        draw_triangle(p[0], p[i], p[i + 1], c);
+    }
+}
+
+fn stroke(p: &[Vec2], thick: f32, c: Color) {
+    for s in p.windows(2) {
+        draw_line(s[0].x, s[0].y, s[1].x, s[1].y, thick, c);
+    }
+}
+
 pub fn difficulty(g: &Game) {
-    centered("HOW MUCH DO YOU TRUST YOURSELF?", 100.0, 48, ink(0.9));
+    let time = g.vfx.time;
+    centered("HOW MUCH DO YOU TRUST YOURSELF?", 78.0, 42, ink(0.85));
+
+    let (w, gap, h, ground) = (84.0, 42.0, 210.0, 356.0);
+    let n = Tier::ALL.len();
+    let x0 = (VW - (w * n as f32 + gap * (n - 1) as f32)) * 0.5;
+    let step = w + gap;
+    draw_rectangle(0.0, ground, VW, VH - ground, Color::new(0.0, 0.0, 0.0, 0.5));
+    draw_rectangle(0.0, ground, VW, 1.0, ink(0.10));
+
     for (i, &tier) in Tier::ALL.iter().enumerate() {
-        let on = i == g.cursor;
+        let lift = (1.0 - (g.cursor_anim - i as f32).abs()).clamp(0.0, 1.0);
+        let lift = lift * lift * (3.0 - 2.0 * lift);
         let open = g.profile.unlocked(tier);
-        let label = if open { tier.name().to_string() } else { format!("{}  [LOCKED]", tier.name()) };
-        let a = match (on, open) {
-            (true, true) => 0.95,
-            (true, false) => 0.45,
-            (false, true) => 0.4,
-            (false, false) => 0.16,
-        };
-        item(&label, 162.0 + i as f32 * 39.0, 32, on, ink(a));
+        let amount = if open { lift } else { 0.0 };
+        let x = x0 + i as f32 * step;
+        let cx = x + w * 0.5;
+
+        // stone surround
+        fill(&arch_points(x - 9.0, ground, w + 18.0, h + 17.0), vfx::MID);
+        let doorway = arch_points(x, ground, w, h);
+        fill(&doorway, vfx::FG);
+
+        if amount > 0.01 {
+            let flicker = 0.93 + 0.07 * (time * 2.3).sin();
+            let a = amount * flicker;
+            g.vfx.halo(vec2(cx, ground - h * 0.45), 190.0, 0.34 * a);
+            fill(&doorway, Color::new(0.80, 0.83, 0.88, 0.82 * a));
+            // light thrown across the floor, fading with distance
+            for k in 0..12 {
+                let (p, q) = (k as f32 / 12.0, (k + 1) as f32 / 12.0);
+                let (y1, y2) = (ground + p * 34.0, ground + q * 34.0);
+                let c = Color::new(0.80, 0.83, 0.88, 0.22 * a * (1.0 - p));
+                let (l1, r1, l2, r2) = (x - p * 28.0, x + w + p * 28.0, x - q * 28.0, x + w + q * 28.0);
+                draw_triangle(vec2(l1, y1), vec2(r1, y1), vec2(r2, y2), c);
+                draw_triangle(vec2(l1, y1), vec2(r2, y2), vec2(l2, y2), c);
+            }
+        }
+
+        // the door leaf, hinged on the left
+        let leaf = arch_points(x, ground, w * (1.0 - 0.78 * amount), h - 16.0 * amount);
+        fill(&leaf, vfx::FG);
+        stroke(&leaf, 1.0, ink(0.10 + 0.12 * lift));
+        stroke(&doorway, 1.2, ink(if open { 0.16 + 0.55 * lift } else { 0.10 + 0.15 * lift }));
+        if open {
+            draw_circle(x + w * (1.0 - 0.78 * amount) - 8.0 + 4.0 * amount, ground - h * 0.38, 2.2, ink(0.35));
+        } else {
+            for (y1, y2) in [(ground - 140.0, ground - 76.0), (ground - 76.0, ground - 140.0)] {
+                draw_line(x - 5.0, y1, x + w + 5.0, y2, 13.0, vfx::MID);
+                for (nx, ny) in [(x + 5.0, y1 + (y2 - y1) * 0.1), (x + w - 5.0, y1 + (y2 - y1) * 0.9)] {
+                    draw_circle(nx, ny, 2.0, ink(0.28));
+                }
+            }
+        }
+
+        if g.profile.cleared.contains(&tier) {
+            let c = vec2(cx, ground - h - 31.0);
+            let col = ink(0.35 + 0.4 * lift);
+            draw_line(c.x - 7.0, c.y, c.x - 2.0, c.y + 5.0, 2.0, col);
+            draw_line(c.x - 2.0, c.y + 5.0, c.x + 8.0, c.y - 6.0, 2.0, col);
+        }
+
+        let label = tier.name();
+        let natural = measure_text(label, None, 19, 1.0).width;
+        let size = (19.0 * ((w + 28.0) / natural).min(1.0)) as u16;
+        centered_at(label, cx, ground + 56.0, size, ink(if open { 0.32 + 0.6 * lift } else { 0.18 + 0.2 * lift }));
     }
+
+    // You, walking to whichever door you're considering.
+    let travel = g.cursor as f32 - g.cursor_anim;
+    let moving = travel.abs() > 0.04;
+    let facing = if travel < -0.04 { -1.0 } else { 1.0 };
+    let s = 1.65;
+    let c = vec2(x0 + g.cursor_anim * step + w * 0.66, ground - 16.0 * s);
+    let stride = if moving { (time * 16.0).sin() * 4.0 } else { 0.0 };
+    let breathe = if moving { 0.0 } else { (time * 2.0).sin() * 0.7 };
+    draw_ellipse(c.x, ground + 2.0, 19.0, 3.5, 0.0, Color::new(0.0, 0.0, 0.0, 0.7));
+    for side in [-1.0f32, 1.0] {
+        draw_line(c.x + side * 3.0 * s, c.y + 6.0 * s, c.x + (side * 3.5 + side * stride) * s, ground, 4.0 * s, vfx::FG);
+    }
+    draw_circle(c.x, c.y + 4.0 * s, 7.0 * s, vfx::FG);
+    let head = vec2(c.x + facing * s, c.y - 7.0 * s + breathe);
+    draw_circle(head.x, head.y, 9.5 * s, vfx::FG);
+    let blink = if time % 3.7 < 0.12 { 0.15 } else { 1.0 };
+    for side in [-3.4, 3.4] {
+        let e = head + vec2((side + facing * 1.4) * s, -0.5);
+        g.vfx.halo(e, 13.0, 0.35);
+        draw_ellipse(e.x, e.y, 2.1 * s, 2.1 * s * blink, 0.0, WHITE);
+    }
+
     let tier = Tier::ALL[g.cursor];
-    let blurb = if g.profile.unlocked(tier) { tier.blurb() } else { "Clear Hard to find out." };
-    centered(blurb, 452.0, 23, ink(0.55));
-    if let Some(&b) = g.profile.bests.get(&Profile::run_key(tier)) {
-        centered(&format!("best run  {}", clock(b)), 480.0, 21, ink(0.35));
+    let open = g.profile.unlocked(tier);
+    centered(tier.name(), 473.0, 34, ink(if open { 0.92 } else { 0.45 }));
+    let blurb = if open { tier.blurb() } else { "Locked. Clear Hard to find out." };
+    let natural = measure_text(blurb, None, 21, 1.0).width;
+    centered(blurb, 499.0, (21.0 * (900.0 / natural).min(1.0)) as u16, ink(0.5));
+    let hint = "LEFT/RIGHT choose     ENTER start     ESC back";
+    if open {
+        let best = g.profile.bests.get(&Profile::run_key(tier)).map_or("no record yet".to_string(), |&b| format!("best run  {}", clock(b)));
+        centered(&format!("{} levels   ·   {best}   ·   {hint}", tier.levels().len()), 527.0, 15, ink(0.22));
+    } else {
+        centered(hint, 527.0, 15, ink(0.22));
     }
-    centered("ENTER start     ESC back", 520.0, 18, ink(0.22));
+}
+
+fn centered_at(text: &str, cx: f32, y: f32, size: u16, color: Color) {
+    let m = measure_text(text, None, size, 1.0);
+    draw_text(text, cx - m.width * 0.5, y, size as f32, color);
 }
 
 pub fn pause(g: &Game) {
@@ -236,15 +354,10 @@ pub fn summary(g: &Game) {
     };
     centered(&best, 288.0, 24, ink(0.55));
 
-    let start = run.tier.levels().start;
-    let cells: Vec<String> = run.level_deaths.iter().enumerate().map(|(i, d)| format!("L{}: {d}", start + i + 1)).collect();
-    for (row, chunk) in cells.chunks(8).enumerate() {
-        centered(&chunk.join("   "), 342.0 + row as f32 * 28.0, 22, ink(0.38));
-    }
     if let Some(c) = s.cause {
-        centered(c, 428.0, 25, ink(0.55));
+        centered(c, 372.0, 25, ink(0.55));
     }
-    centered(s.pace, 460.0, 25, ink(0.55));
+    centered(s.pace, 404.0, 25, ink(0.55));
     if s.age > 1.2 {
         centered("SPACE continue     C save result card", 516.0, 24, ink(0.4 + 0.3 * (g.vfx.time * 2.2).sin()));
     }
@@ -324,17 +437,15 @@ pub fn unlocked(g: &Game) {
 
 pub fn profile(g: &Game) {
     centered("PROFILE", 112.0, 66, ink(0.92));
-    let name = if g.profile.name.is_empty() { "(no name yet)".to_string() } else { g.profile.name.clone() };
-    match &g.typing {
+    let (label, shade) = match &g.typing {
         Some(t) => {
             let caret = if g.vfx.time % 1.0 < 0.5 { "_" } else { " " };
-            centered("What should the Narrator call you?", 210.0, 28, ink(0.5));
-            centered(&format!("{t}{caret}"), 278.0, 54, ink(0.95));
-            centered("ENTER save     ESC cancel", 520.0, 18, ink(0.22));
-            return;
+            if t.is_empty() { (format!("type your name{caret}"), 0.4) } else { (format!("{t}{caret}"), 0.95) }
         }
-        None => centered(&name, 182.0, 36, ink(0.7)),
-    }
+        None if g.profile.player_name.is_empty() => ("(no name yet)".to_string(), 0.7),
+        None => (g.profile.player_name.clone(), 0.7),
+    };
+    centered(&label, 182.0, 36, ink(shade));
     let stats = format!("{} lifetime deaths     {}/{} achievements", g.profile.lifetime_deaths, g.profile.achievements.len(), ach::ALL.len());
     centered(&stats, 224.0, 21, ink(0.35));
     for (i, label) in PROFILE_ITEMS.iter().enumerate() {

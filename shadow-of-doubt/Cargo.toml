@@ -1,6 +1,6 @@
 [package]
 name = "shadow-of-doubt"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 
 [dependencies]
@@ -20,3 +20,6 @@ opt-level = 3
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# Stops Cargo from looking for a Cargo.toml in parent folders (e.g. Downloads).
+[workspace]
