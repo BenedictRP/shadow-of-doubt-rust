@@ -4,11 +4,77 @@ use macroquad::math::{vec2, Rect, Vec2};
 
 use crate::difficulty::{Rules, Tier};
 use crate::levels_extra as extra;
+use crate::levels_hard as hard;
+use crate::levels_liars as liars;
 use crate::player::{hits, Input, Player, SIZE};
 use crate::triggers::{self, Cond, TriggerAction as A, TriggerZone as Zone};
 
 pub const DT: f32 = 1.0 / 60.0;
-pub const LEVEL_COUNT: usize = 16;
+pub const LEVEL_COUNT: usize = 36;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Variant {
+    #[default]
+    Original,
+    Learned,
+    Handmade,
+}
+
+#[derive(Clone, Debug)]
+pub struct Flag {
+    pub rect: Rect,
+    pub fuse: Option<f32>,
+    /// Seconds since it exploded (0 = hasn't).
+    pub boom: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Prompt {
+    pub open: bool,
+    pub t: f32,
+    /// Left/right must be released once before an answer counts.
+    pub ready: bool,
+}
+
+impl Prompt {
+    pub fn yes_is_left(&self) -> bool {
+        (self.t / 0.9) as u32 % 2 == 0
+    }
+}
+
+/// Per-level gimmicks that don't fit the platform/spike/trigger model.
+#[derive(Clone, Debug, Default)]
+pub struct Extras {
+    pub red_light: bool,
+    pub dark: bool,
+    pub camera_liar: bool,
+    pub shield_bait: bool,
+    pub flags: Vec<Flag>,
+    /// Doors that bite.
+    pub teeth: Vec<Rect>,
+    pub prompt: Option<Prompt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub red: bool,
+    pub lying: bool,
+    /// Seconds into the current phase.
+    pub t: f32,
+}
+
+pub fn light_at(time: f32) -> Light {
+    const GREEN: f32 = 2.2;
+    const RED: f32 = 1.35;
+    let cycle = (time / (GREEN + RED)) as u32;
+    let t = time % (GREEN + RED);
+    if t < GREEN {
+        Light { red: false, lying: false, t }
+    } else {
+        // Every second red light claims to be green. The eye never lies; the text does.
+        Light { red: true, lying: cycle % 2 == 1, t: t - GREEN }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Waypoint {
@@ -87,6 +153,9 @@ pub struct Spikes {
     pub active: bool,
     pub delay: f32,
     pub vel: Vec2,
+    /// Pop-up spikes are harmless until this reaches zero.
+    pub arm: f32,
+    pub arm_total: f32,
 }
 
 impl Spikes {
@@ -151,7 +220,7 @@ pub struct Door {
 impl Door {
     pub fn touches(&self, body: Rect) -> bool {
         let r = self.rect;
-        self.target.is_none() && hits(&Rect::new(r.x + 8.0, r.y + 6.0, r.w - 16.0, r.h - 12.0), &body)
+        self.target.is_none() && hits(&Rect::new(r.x + 5.0, r.y + 6.0, r.w - 10.0, r.h - 12.0), &body)
     }
 }
 
@@ -166,6 +235,7 @@ pub struct Level {
     pub moving_hazards: Vec<Hazard>,
     pub fake_elements: Vec<Fake>,
     pub door: Door,
+    pub extras: Extras,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,11 +253,20 @@ pub enum Cause {
     Object,
     TimeUp,
     GaveUp,
+    Liar,
+    Explosion,
+    Gullible,
+    Teeth,
 }
 
 #[derive(Clone)]
 pub struct World {
     pub rules: Rules,
+    /// The player touched down this step.
+    pub landed: bool,
+    pub freeze_delay: f32,
+    pub freeze: f32,
+    pub fake_death: bool,
     pub cause: Option<Cause>,
     pub time_limit: Option<f32>,
     /// Set by the sim, drained by the game loop (for sound effects).
@@ -202,13 +281,25 @@ pub struct World {
 }
 
 impl World {
-    pub fn new(index: usize, deaths: u32, tier: Tier) -> Self {
-        let level = build(index, deaths);
+    pub fn new(index: usize, deaths: u32, tier: Tier, variant: Variant) -> Self {
+        let mut level = build(index, deaths);
+        match variant {
+            Variant::Original => {}
+            Variant::Learned => {
+                liars::learn(index, &mut level);
+            }
+            Variant::Handmade => level = liars::handmade(),
+        }
         let rules = tier.rules();
+        hard::aim(index, &mut level, rules.trap_speed);
         let player = Player::new(level.spawn, &rules);
         Self {
             time_limit: rules.time_limited.then_some(TIME_LIMITS[index]),
             rules,
+            landed: false,
+            freeze_delay: 0.0,
+            freeze: 0.0,
+            fake_death: false,
             cause: None,
             jumped: false,
             trap_fired: false,
@@ -232,6 +323,22 @@ impl World {
         }
         self.time += DT;
         let trap_dt = DT * self.rules.trap_speed;
+
+        if let Some(p) = self.level.extras.prompt.as_mut().filter(|p| p.open) {
+            p.t += DT;
+            if !input.left && !input.right {
+                p.ready = true;
+            } else if p.ready && input.left != input.right {
+                if input.left == p.yes_is_left() {
+                    self.outcome = Outcome::Won;
+                } else {
+                    *p = Prompt::default();
+                    self.player.pos = self.level.spawn;
+                    self.player.vel = Vec2::ZERO;
+                }
+            }
+            return;
+        }
 
         // 1. Moving platforms: carry riders, shove anyone in the way.
         for i in 0..self.level.platforms.len() {
@@ -264,7 +371,15 @@ impl World {
         }
 
         // 2. Player.
-        let jumped = self.player.update(input, &self.level.platforms);
+        let frozen = self.freeze > 0.0 && self.freeze_delay <= 0.0;
+        if self.freeze_delay > 0.0 {
+            self.freeze_delay -= trap_dt;
+        } else if self.freeze > 0.0 {
+            self.freeze -= DT;
+        }
+        let was_grounded = self.player.grounded || self.time <= DT;
+        let jumped = !frozen && self.player.update(input, &self.level.platforms);
+        self.landed = self.player.grounded && !was_grounded;
         self.jumped |= jumped;
 
         // 3. Traps.
@@ -274,6 +389,40 @@ impl World {
         let body = self.player.rect();
         let mut solidified = Vec::new();
         let mut killed = None;
+        let ex = &mut self.level.extras;
+        if ex.shield_bait && input.act {
+            killed = Some(Cause::Gullible);
+        }
+        if ex.teeth.iter().any(|r| hits(&Rect::new(r.x + 5.0, r.y + 6.0, r.w - 10.0, r.h - 12.0), &body)) {
+            killed = Some(Cause::Teeth);
+        }
+        for f in &mut ex.flags {
+            if f.boom > 0.0 {
+                f.boom += DT;
+                continue;
+            }
+            match f.fuse.as_mut() {
+                None if hits(&f.rect, &body) => f.fuse = Some(0.45),
+                Some(t) => {
+                    *t -= DT;
+                    if *t <= 0.0 {
+                        f.boom = DT;
+                        self.rumble = self.rumble.max(0.35);
+                        if (f.rect.center() - self.player.center()).length() < 230.0 {
+                            killed = Some(Cause::Explosion);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if ex.red_light {
+            let light = light_at(self.time);
+            let moving = self.player.vel.x.abs() > 30.0 || !self.player.grounded;
+            if light.red && light.t > 0.4 && moving {
+                killed = Some(Cause::Liar);
+            }
+        }
         for h in self.level.moving_hazards.iter_mut().filter(|h| h.active) {
             h.motion.step(&mut h.rect, trap_dt);
             h.arming = (h.arming - trap_dt).max(0.0);
@@ -293,11 +442,18 @@ impl World {
         for s in self.level.spikes.iter_mut().filter(|s| s.active) {
             if s.delay > 0.0 {
                 s.delay -= trap_dt;
+            } else if s.id == "shy" {
+                // Only creeps closer while you aren't looking at it.
+                let toward = (self.player.center().x - s.rect.center().x).signum();
+                if self.player.facing == toward {
+                    s.rect.x += s.vel.x.abs() * toward * trap_dt;
+                }
             } else {
                 s.rect.x += s.vel.x * trap_dt;
                 s.rect.y += s.vel.y * trap_dt;
             }
-            if hits(&s.hitbox(), &body) {
+            s.arm = (s.arm - trap_dt).max(0.0);
+            if s.arm <= 0.0 && hits(&s.hitbox(), &body) {
                 killed = Some(Cause::Spikes);
             }
         }
@@ -332,7 +488,10 @@ impl World {
         }
         let trap_door = self.level.triggers.iter().any(|t| t.cond == Cond::TouchDoor && !t.fired);
         if self.outcome == Outcome::Playing && !trap_door && self.level.door.touches(body) {
-            self.outcome = Outcome::Won;
+            match self.level.extras.prompt.as_mut() {
+                Some(p) => p.open = true,
+                None => self.outcome = Outcome::Won,
+            }
         }
         if self.outcome == Outcome::Playing && self.time_limit.is_some_and(|t| self.time >= t) {
             self.kill(Cause::TimeUp);
@@ -353,7 +512,7 @@ pub fn ground(x: f32, y: f32, w: f32) -> Platform {
 }
 
 pub fn spikes(x: f32, y: f32, w: f32, h: f32, dir: Dir) -> Spikes {
-    Spikes { id: "", rect: Rect::new(x, y, w, h), dir, active: true, delay: 0.0, vel: Vec2::ZERO }
+    Spikes { id: "", rect: Rect::new(x, y, w, h), dir, active: true, delay: 0.0, vel: Vec2::ZERO, arm: 0.0, arm_total: 0.0 }
 }
 
 pub fn hazard(id: &'static str, rect: Rect, look: HazardLook, solidify: bool) -> Hazard {
@@ -370,7 +529,7 @@ pub fn hazard(id: &'static str, rect: Rect, look: HazardLook, solidify: bool) ->
 }
 
 pub fn door(x: f32, floor_y: f32) -> Door {
-    Door { rect: Rect::new(x, floor_y - 74.0, 46.0, 74.0), target: None, speed: 0.0, upside_down: false, walk: 0.0 }
+    Door { rect: Rect::new(x + 9.0, floor_y - 74.0, 28.0, 74.0), target: None, speed: 0.0, upside_down: false, walk: 0.0 }
 }
 
 pub fn wp(delay: f32, x: f32, y: f32, speed: f32, accel: f32) -> Waypoint {
@@ -388,10 +547,17 @@ pub fn empty(name: &'static str, width: f32, spawn: Vec2, door: Door) -> Level {
         moving_hazards: vec![],
         fake_elements: vec![],
         door,
+        extras: Extras::default(),
     }
 }
 
 pub fn build(index: usize, deaths: u32) -> Level {
+    let mut l = build_base(index, deaths);
+    hard::harden(index, &mut l);
+    l
+}
+
+fn build_base(index: usize, deaths: u32) -> Level {
     match index {
         0 => first_steps(),
         1 => trust_the_floor(),
@@ -402,18 +568,40 @@ pub fn build(index: usize, deaths: u32) -> Level {
         6 => gravitys_betrayal(),
         7 => finale(deaths),
         8 => extra::keep_moving(),
-        9 => extra::deja_vu(),
+        9 => hard::leap_of_faith(),
         10 => extra::going_up(),
         11 => extra::personal_space(),
         12 => extra::rain_check(),
-        13 => extra::left_is_right(),
+        13 => hard::left_is_right(),
         14 => extra::upside_downer(),
-        _ => extra::trust_issues(),
+        15 => extra::trust_issues(),
+        16 => liars::red_light(),
+        17 => liars::fake_checkpoint(),
+        18 => liars::lights_out(),
+        19 => liars::tutorial(),
+        20 => liars::apology(),
+        21 => liars::imposters(),
+        22 => liars::shy(),
+        23 => liars::wrong_way(),
+        24 => liars::technical_difficulties(),
+        25 => liars::still_alive(),
+        26 => liars::are_you_sure(),
+        27 => liars::the_end(),
+        28 => hard::every_edge(),
+        29 => hard::pop_quiz(),
+        30 => hard::the_press(),
+        31 => hard::hunted(),
+        32 => hard::thin_ice(),
+        33 => hard::crossfire(),
+        34 => hard::wrong_hands(),
+        _ => hard::the_way_back(),
     }
 }
 
 /// Nightmare-only countdown for each level, in seconds.
-pub const TIME_LIMITS: [f32; LEVEL_COUNT] = [9.0, 13.0, 10.0, 10.0, 13.0, 17.0, 11.0, 13.0, 9.0, 9.0, 11.0, 14.0, 14.0, 14.0, 13.0, 22.0];
+pub const TIME_LIMITS: [f32; LEVEL_COUNT] = [9.0, 13.0, 10.0, 10.0, 13.0, 17.0, 11.0, 13.0, 9.0, 9.0, 11.0, 14.0, 14.0, 14.0, 13.0, 22.0,
+    40.0, 25.0, 25.0, 25.0, 28.0, 25.0, 30.0, 25.0, 28.0, 28.0, 30.0, 45.0,
+    17.0, 17.0, 18.0, 17.0, 15.0, 17.0, 17.0, 25.0];
 
 // ---------------------------------------------------------------------------
 // The levels

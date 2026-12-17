@@ -6,7 +6,8 @@ use crate::difficulty::Tier;
 use crate::level::HazardLook;
 use crate::save::Profile;
 use crate::vfx::{self, VH, VW};
-use crate::{Game, PAUSE_ITEMS, TITLE_ITEMS};
+use crate::level::{light_at, Variant};
+use crate::{achievements as ach, Game, PAUSE_ITEMS, PROFILE_ITEMS, TITLE_ITEMS};
 
 pub fn ink(a: f32) -> Color {
     Color::new(0.88, 0.9, 0.94, a)
@@ -85,15 +86,45 @@ pub fn hud(g: &Game) {
     right_aligned(&run, 74.0, 17, grey(0.28));
 
     if let Some(limit) = g.world.time_limit {
-        let left = (limit - g.world.time).max(0.0);
+        let mut left = (limit - g.world.time).max(0.0);
+        // The countdown is a liar: with 8 seconds left it claims you have 3.
+        if (3.0..8.0).contains(&left) {
+            left = 1.0 + (left - 3.0) * 0.4;
+        }
         let color = if left < 3.0 { Color::new(0.95, 0.45, 0.42, 0.9) } else { grey(0.6) };
         centered(&format!("{left:4.1}"), 42.0, 44, color);
     }
-    if let Some((line, t)) = g.death_line {
+    if let Some((line, t)) = g.death_line.filter(|_| !g.world.level.extras.red_light || g.world.time < 1.8) {
         centered(line, 98.0, 28, ink(0.75 * t.min(0.5) * 2.0));
     }
+    if g.world.level.extras.red_light {
+        traffic_light(g);
+    }
+    if let Some(p) = g.world.level.extras.prompt.as_ref().filter(|p| p.open) {
+        are_you_sure(p.yes_is_left());
+    }
+    if g.world.fake_death && g.world.freeze > 0.0 {
+        centered("YOU DIED", 230.0, 96, ink(0.9));
+        centered("skill issue", 278.0, 30, ink(0.5));
+    }
+    if g.world.freeze > 0.0 && g.world.freeze_delay <= 0.0 && !g.world.fake_death {
+        let t = g.vfx.time * 6.0;
+        draw_rectangle(0.0, 0.0, VW, VH, Color::new(0.0, 0.0, 0.0, 0.25));
+        for k in 0..8 {
+            let a = k as f32 / 8.0 * std::f32::consts::TAU;
+            let lit = ((t as i32 - k).rem_euclid(8)) as f32 / 8.0;
+            draw_circle(VW * 0.5 + a.cos() * 34.0, 185.0 + a.sin() * 34.0, 6.0, ink(1.0 - lit * 0.85));
+        }
+        centered("Shadow of Doubt is not responding...", 270.0, 26, ink(0.75));
+    }
+    if g.profile.settings.narrator && g.narrator.left > 0.0 {
+        subtitle(&g.narrator.text, g.narrator.left.min(0.4) / 0.4);
+    }
+    if g.run.variant == Variant::Learned {
+        draw_text("it learned", 22.0, 74.0, 17.0, Color::new(0.95, 0.55, 0.5, 0.6));
+    }
     if g.run.tier.rules().hints {
-        if let Some(h) = HINTS.get(g.run.index) {
+        if let Some(h) = HINTS.get(g.run.index).filter(|_| g.run.variant == Variant::Original) {
             centered(h, VH - 34.0, 21, grey(0.5));
         }
     }
@@ -111,7 +142,7 @@ pub fn title(g: &Game) {
     }
     for (i, label) in TITLE_ITEMS.iter().enumerate() {
         let on = i == g.cursor;
-        item(label, 348.0 + i as f32 * 38.0, 34, on, ink(if on { 0.95 } else { 0.4 }));
+        item(label, 322.0 + i as f32 * 28.0, 28, on, ink(if on { 0.95 } else { 0.4 }));
     }
     centered("made by  github.com/BenedictRP", 494.0, 22, ink(0.5));
     centered("UP/DOWN choose     ENTER select     M mute", 520.0, 18, ink(0.22));
@@ -129,7 +160,7 @@ pub fn difficulty(g: &Game) {
             (false, true) => 0.4,
             (false, false) => 0.16,
         };
-        item(&label, 190.0 + i as f32 * 48.0, 38, on, ink(a));
+        item(&label, 162.0 + i as f32 * 39.0, 32, on, ink(a));
     }
     let tier = Tier::ALL[g.cursor];
     let blurb = if g.profile.unlocked(tier) { tier.blurb() } else { "Clear Hard to find out." };
@@ -162,7 +193,7 @@ pub fn settings(g: &Game) {
     let rows = [("Master Volume", s.master), ("SFX Volume", s.sfx), ("Music Volume", s.music)];
     for (i, (name, value)) in rows.into_iter().enumerate() {
         let on = i == g.cursor;
-        let y = 225.0 + i as f32 * 58.0;
+        let y = 205.0 + i as f32 * 50.0;
         let color = ink(if on { 0.95 } else { 0.4 });
         draw_text(name, 205.0, y, 32.0, color);
         for k in 0..10u8 {
@@ -181,8 +212,10 @@ pub fn settings(g: &Game) {
         }
     }
     let mute = if s.muted { "Mute: ON" } else { "Mute: OFF" };
-    item(mute, 420.0, 34, g.cursor == 3, ink(if g.cursor == 3 { 0.95 } else { 0.4 }));
-    item("Back", 468.0, 34, g.cursor == 4, ink(if g.cursor == 4 { 0.95 } else { 0.4 }));
+    let tone = |i: usize| ink(if g.cursor == i { 0.95 } else { 0.4 });
+    item(mute, 382.0, 32, g.cursor == 3, tone(3));
+    item(if s.narrator { "Narrator: ON" } else { "Narrator: OFF" }, 426.0, 32, g.cursor == 4, tone(4));
+    item("Back", 476.0, 32, g.cursor == 5, tone(5));
     centered("LEFT/RIGHT adjust     ESC back", 520.0, 18, ink(0.22));
 }
 
@@ -213,7 +246,7 @@ pub fn summary(g: &Game) {
     }
     centered(s.pace, 460.0, 25, ink(0.55));
     if s.age > 1.2 {
-        centered("Press SPACE", 516.0, 26, ink(0.4 + 0.3 * (g.vfx.time * 2.2).sin()));
+        centered("SPACE continue     C save result card", 516.0, 24, ink(0.4 + 0.3 * (g.vfx.time * 2.2).sin()));
     }
 }
 
@@ -225,4 +258,102 @@ pub fn message(g: &Game) {
     draw_rectangle(x - 12.0, y - 19.0, m.width + 24.0, 25.0, Color::new(0.0, 0.0, 0.0, 0.75 * a));
     let c = if *ok { Color::new(0.72, 0.9, 0.76, a) } else { Color::new(0.97, 0.58, 0.54, a) };
     draw_text(text, x, y, 21.0, c);
+}
+
+fn subtitle(text: &str, a: f32) {
+    let mut lines: Vec<String> = vec![String::new()];
+    for word in text.split_whitespace() {
+        let last = lines.last_mut().unwrap();
+        let candidate = if last.is_empty() { word.to_string() } else { format!("{last} {word}") };
+        if measure_text(&candidate, None, 23, 1.0).width > 760.0 && !last.is_empty() {
+            lines.push(word.to_string());
+        } else {
+            *last = candidate;
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let y = VH - 66.0 - (lines.len() - 1 - i) as f32 * 26.0;
+        let m = measure_text(line, None, 23, 1.0);
+        draw_rectangle((VW - m.width) * 0.5 - 10.0, y - 19.0, m.width + 20.0, 26.0, Color::new(0.0, 0.0, 0.0, 0.6 * a));
+        centered(line, y, 23, Color::new(0.93, 0.88, 0.7, 0.95 * a));
+    }
+}
+
+fn traffic_light(g: &Game) {
+    let light = light_at(g.world.time);
+    let (text, color) = if !light.red {
+        ("GREEN. MOVE.", Color::new(0.5, 0.85, 0.55, 0.95))
+    } else if !light.lying {
+        ("RED. DON'T MOVE.", Color::new(0.95, 0.4, 0.38, 0.95))
+    } else {
+        ("GREEN. GO.", Color::new(0.5, 0.85, 0.55, 0.95))
+    };
+    centered(text, 150.0, 46, color);
+    // The eye is the part that tells the truth.
+    let c = vec2(VW * 0.5, 215.0);
+    let open = if light.red { (light.t / 0.25).min(1.0) } else { 0.06 };
+    draw_ellipse(c.x, c.y, 62.0, 34.0 * open + 2.0, 0.0, ink(0.85));
+    if light.red {
+        draw_circle(c.x, c.y, 24.0 * open, Color::new(0.75, 0.1, 0.1, 0.95));
+        draw_circle(c.x, c.y, 10.0 * open, vfx::FG);
+    }
+}
+
+fn are_you_sure(yes_is_left: bool) {
+    draw_rectangle(0.0, 0.0, VW, VH, Color::new(0.0, 0.0, 0.0, 0.55));
+    centered("Are you sure you want to finish?", 185.0, 46, ink(0.95));
+    let (l, r) = if yes_is_left { ("YES", "NO") } else { ("NO", "YES") };
+    for (label, x) in [(l, 270.0), (r, 540.0)] {
+        draw_rectangle_lines(x, 250.0, 150.0, 72.0, 3.0, ink(0.7));
+        let m = measure_text(label, None, 48, 1.0);
+        draw_text(label, x + (150.0 - m.width) * 0.5, 302.0, 48.0, ink(0.95));
+    }
+    centered("press LEFT or RIGHT", 380.0, 24, ink(0.45));
+}
+
+pub fn unlocked(g: &Game) {
+    let Some((name, t)) = g.unlocked else { return };
+    let a = t.min(0.4) / 0.4;
+    let text = format!("ACHIEVEMENT   {name}");
+    let m = measure_text(&text, None, 23, 1.0);
+    let x = (VW - m.width) * 0.5;
+    draw_rectangle(x - 16.0, 104.0, m.width + 32.0, 34.0, Color::new(0.0, 0.0, 0.0, 0.8 * a));
+    draw_rectangle_lines(x - 16.0, 104.0, m.width + 32.0, 34.0, 2.0, Color::new(0.93, 0.82, 0.5, 0.8 * a));
+    draw_text(&text, x, 128.0, 23.0, Color::new(0.93, 0.82, 0.5, a));
+}
+
+pub fn profile(g: &Game) {
+    centered("PROFILE", 112.0, 66, ink(0.92));
+    let name = if g.profile.name.is_empty() { "(no name yet)".to_string() } else { g.profile.name.clone() };
+    match &g.typing {
+        Some(t) => {
+            let caret = if g.vfx.time % 1.0 < 0.5 { "_" } else { " " };
+            centered("What should the Narrator call you?", 210.0, 28, ink(0.5));
+            centered(&format!("{t}{caret}"), 278.0, 54, ink(0.95));
+            centered("ENTER save     ESC cancel", 520.0, 18, ink(0.22));
+            return;
+        }
+        None => centered(&name, 182.0, 36, ink(0.7)),
+    }
+    let stats = format!("{} lifetime deaths     {}/{} achievements", g.profile.lifetime_deaths, g.profile.achievements.len(), ach::ALL.len());
+    centered(&stats, 224.0, 21, ink(0.35));
+    for (i, label) in PROFILE_ITEMS.iter().enumerate() {
+        let on = i == g.cursor;
+        item(label, 302.0 + i as f32 * 46.0, 34, on, ink(if on { 0.95 } else { 0.4 }));
+    }
+    centered("ENTER select     ESC back", 520.0, 18, ink(0.22));
+}
+
+pub fn achievements(g: &Game) {
+    let have = ach::ALL.iter().filter(|d| g.profile.achievements.iter().any(|a| a == d.id)).count();
+    centered(&format!("ACHIEVEMENTS   {have}/{}", ach::ALL.len()), 66.0, 48, ink(0.92));
+    for (i, d) in ach::ALL.iter().enumerate() {
+        let got = g.profile.achievements.iter().any(|a| a == d.id);
+        let x = if i < 10 { 62.0 } else { 508.0 };
+        let y = 122.0 + (i % 10) as f32 * 39.0;
+        let color = if got { Color::new(0.93, 0.82, 0.5, 0.95) } else { ink(0.25) };
+        draw_text(if got { d.name } else { "???" }, x, y, 24.0, color);
+        draw_text(d.how, x, y + 16.0, 17.0, ink(if got { 0.55 } else { 0.28 }));
+    }
+    centered("ESC back", 524.0, 18, ink(0.22));
 }

@@ -30,6 +30,10 @@ pub fn death_line(cause: Cause) -> &'static str {
         Cause::Object => pick(&["killed by set dressing", "that had your name on it", "look up sometimes", "defeated by an object", "it wasn't even alive"]),
         Cause::TimeUp => pick(&["too slow", "the clock got you", "were you sightseeing?", "buffering..."]),
         Cause::GaveUp => pick(&["pressed R. we saw that.", "strategic surrender", "rage reset detected", "that one didn't count (it did)"]),
+        Cause::Liar => pick(&["that was a lie :)", "it said green. it was not green.", "you believed text?", "trust issues loading..."]),
+        Cause::Explosion => pick(&["progress saved!", "checkpoint reached (violently)", "that flag had plans"]),
+        Cause::Gullible => pick(&["shield activated", "you pressed it. you actually pressed it.", "reading is dangerous"]),
+        Cause::Teeth => pick(&["that was not a door", "wrong door. mouth.", "chomp"]),
     }
 }
 
@@ -46,6 +50,10 @@ pub fn cause_line(counts: &[(Cause, u32)]) -> Option<&'static str> {
         Cause::Object => "Cause of death: losing fights to inanimate objects.",
         Cause::TimeUp => "Cause of death: taking in the scenery.",
         Cause::GaveUp => "Cause of death: the R key. That was self-inflicted.",
+        Cause::Liar => "Cause of death: believing what you read.",
+        Cause::Explosion => "Cause of death: optimism about checkpoints.",
+        Cause::Gullible => "Cause of death: following instructions.",
+        Cause::Teeth => "Cause of death: walking into a mouth.",
     })
 }
 

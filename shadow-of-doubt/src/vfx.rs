@@ -237,7 +237,7 @@ impl Vfx {
 
         let door_c = l.door.rect.center();
         let pulse = 1.0 + (self.time * 2.0).sin() * 0.05;
-        self.halo(door_c, 175.0 * pulse, 0.30);
+        self.halo(door_c, 115.0 * pulse, 0.30);
         if alive {
             self.halo(pc, 150.0, 0.25);
         }
@@ -251,8 +251,11 @@ impl Vfx {
                     draw_rectangle(f.rect.right() - 48.0, 120.0, 3.0, f.rect.y - 120.0, MID);
                     draw_rectangle(f.rect.x, f.rect.y, f.rect.w, f.rect.h, MID);
                     draw_rectangle_lines(f.rect.x, f.rect.y, f.rect.w, f.rect.h, 2.0, Color::new(0.7, 0.72, 0.76, 0.5 * flicker));
-                    let m = measure_text(text, None, 48, 1.0);
-                    draw_text(text, f.rect.x + (f.rect.w - m.width) * 0.5, f.rect.y + 48.0, 48.0, Color::new(0.93, 0.95, 1.0, 0.9 * flicker));
+                    let natural = measure_text(text, None, 48, 1.0);
+                    let size = (48.0 * ((f.rect.w - 28.0) / natural.width).min(1.0)) as u16;
+                    let m = measure_text(text, None, size, 1.0);
+                    let baseline = f.rect.y + (f.rect.h - m.height) * 0.5 + m.offset_y;
+                    draw_text(text, f.rect.x + (f.rect.w - m.width) * 0.5, baseline, size as f32, Color::new(0.93, 0.95, 1.0, 0.9 * flicker));
                 }
                 FakeLook::Spike => {
                     // Identical to a real spike until it is revealed as mid-ground scenery.
@@ -268,6 +271,40 @@ impl Vfx {
         }
 
         door(&l.door, self.time);
+        for r in &l.extras.teeth {
+            // A very normal door. It opens its mouth when you get close.
+            let mut d = l.door.clone();
+            d.rect = *r;
+            d.target = None;
+            self.halo(r.center(), 115.0 * pulse, 0.30);
+            door(&d, self.time);
+            let near = 1.0 - (((r.center() - pc).length() - 60.0) / 110.0).clamp(0.0, 1.0);
+            if near > 0.0 {
+                let len = 15.0 * near;
+                for i in 0..3 {
+                    let x = r.x + 4.0 + i as f32 * 6.7;
+                    draw_triangle(vec2(x, r.y + 22.0), vec2(x + 6.7, r.y + 22.0), vec2(x + 3.3, r.y + 22.0 + len), FG);
+                    draw_triangle(vec2(x, r.bottom()), vec2(x + 6.7, r.bottom()), vec2(x + 3.3, r.bottom() - len), FG);
+                }
+            }
+        }
+        for f in &l.extras.flags {
+            let r = f.rect;
+            if f.boom > 0.0 {
+                let t = (f.boom / 0.7).min(1.0);
+                if t < 1.0 {
+                    self.halo(r.center(), 120.0 + 260.0 * t, 0.9 * (1.0 - t));
+                    draw_circle_lines(r.center().x, r.center().y, 230.0 * t.sqrt(), 5.0 * (1.0 - t), Color::new(0.9, 0.9, 0.9, 1.0 - t));
+                }
+                continue;
+            }
+            self.halo(r.center(), 90.0, 0.2);
+            draw_rectangle(r.x, r.y, 4.0, r.h, FG);
+            let wave = (self.time * 4.0).sin() * 4.0;
+            let lit = f.fuse.is_some_and(|t| (t * 16.0) as i32 % 2 == 0);
+            let c = if lit { Color::new(0.95, 0.95, 0.95, 1.0) } else { FG };
+            draw_triangle(vec2(r.x + 4.0, r.y), vec2(r.x + 40.0, r.y + 13.0 + wave), vec2(r.x + 4.0, r.y + 27.0), c);
+        }
 
         for s in l.spikes.iter().filter(|s| s.active) {
             if s.dir == Dir::Right {
@@ -295,7 +332,15 @@ impl Vfx {
                     i += 1.0;
                 }
             } else {
-                spike_row(s.rect, s.dir, FG);
+                let mut r = s.rect;
+                if s.arm_total > 0.0 {
+                    // Punching out of the floor.
+                    let up = 1.0 - (s.arm / s.arm_total).clamp(0.0, 1.0);
+                    let h = r.h * (0.35 + 0.65 * up);
+                    r.y += r.h - h;
+                    r.h = h;
+                }
+                spike_row(r, s.dir, FG);
             }
         }
 
@@ -350,6 +395,14 @@ impl Vfx {
             }
         }
 
+        if l.extras.dark {
+            // Lights out: everything but the eyes and the door.
+            draw_rectangle(-2000.0, -2000.0, 8000.0, 6000.0, Color::new(0.0, 0.0, 0.0, 0.975));
+            self.halo(door_c, 90.0, 0.45);
+            if alive {
+                self.halo(pc, 58.0, 0.10);
+            }
+        }
         if alive {
             self.player(w);
         }
@@ -446,21 +499,27 @@ fn door(d: &crate::level::Door, time: f32) {
             draw_line(knee.x, knee.y, foot.x, foot.y, 5.0, FG);
         }
     }
-    let glow = 0.78 + (time * 2.3).sin() * 0.08;
-    let light = Color::new(0.82, 0.85, 0.9, glow);
-    let rad = r.w * 0.5;
-    let b = 6.0;
-    if d.upside_down {
-        draw_rectangle(r.x, r.y, r.w, r.h - rad, FG);
-        draw_circle(r.x + rad, r.bottom() - rad, rad, FG);
-        draw_rectangle(r.x + b, r.y, r.w - 2.0 * b, r.h - rad, light);
-        draw_circle(r.x + rad, r.bottom() - rad, rad - b, light);
+    // A narrow doorway, left ajar: thin frame, a blade of light, a pointed arch.
+    let glow = 0.82 + (time * 2.3).sin() * 0.08;
+    let light = Color::new(0.86, 0.89, 0.94, glow);
+    let arch = 17.0;
+    let b = 4.0;
+    let cx = r.x + r.w * 0.5;
+    let (base, spring, tip, dir) = if d.upside_down {
+        (r.y, r.bottom() - arch, r.bottom(), 1.0)
     } else {
-        draw_rectangle(r.x, r.y + rad, r.w, r.h - rad, FG);
-        draw_circle(r.x + rad, r.y + rad, rad, FG);
-        draw_rectangle(r.x + b, r.y + rad, r.w - 2.0 * b, r.h - rad, light);
-        draw_circle(r.x + rad, r.y + rad, rad - b, light);
-    }
+        (r.bottom(), r.y + arch, r.y, -1.0)
+    };
+    let body = |x: f32, w: f32, c: Color| draw_rectangle(x, base.min(spring), w, (base - spring).abs(), c);
+    body(r.x, r.w, FG);
+    draw_triangle(vec2(r.x, spring), vec2(r.right(), spring), vec2(cx, tip), FG);
+    body(r.x + b, r.w - 2.0 * b, light);
+    draw_triangle(vec2(r.x + b, spring), vec2(r.right() - b, spring), vec2(cx, tip - dir * 6.0), light);
+    // the door itself, swung partly open
+    let far = spring - dir * 9.0;
+    draw_triangle(vec2(r.x + b, base), vec2(r.x + b, spring), vec2(cx, far), FG);
+    draw_triangle(vec2(r.x + b, base), vec2(cx, far), vec2(cx, base + dir * 7.0), FG);
+    draw_circle(cx - 3.5, (base + spring) * 0.5, 1.6, light);
 }
 
 fn text_block(text: &str, r: Rect) {

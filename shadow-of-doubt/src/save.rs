@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::difficulty::Tier;
-use crate::level::{Outcome, World};
+use crate::level::{Outcome, Variant, World};
 use crate::player::Input;
 
 const SAVE_VERSION: u32 = 1;
@@ -24,6 +24,7 @@ pub fn data_dir() -> PathBuf {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub narrator: bool,
     pub master: u8,
     pub sfx: u8,
     pub music: u8,
@@ -32,7 +33,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { master: 8, sfx: 8, music: 6, muted: false }
+        Self { narrator: true, master: 8, sfx: 8, music: 6, muted: false }
     }
 }
 
@@ -59,14 +60,79 @@ pub struct Profile {
     /// "HARD/L14" -> best clear of that level, "HARD/run" -> best full run. Seconds.
     pub bests: BTreeMap<String, f64>,
     pub cleared: Vec<Tier>,
+    /// What the Narrator calls you.
+    pub name: String,
+    pub achievements: Vec<String>,
+    pub lifetime_deaths: u32,
+    /// Times each level has been beaten; feeds "traps that learn".
+    pub clears: BTreeMap<String, u32>,
 }
 
 impl Profile {
+    pub fn variant_for(&self, tier: Tier, level: usize) -> Variant {
+        let beaten = self.clears.get(&format!("L{}", level + 1)).copied().unwrap_or(0);
+        if tier != Tier::Story && beaten >= 3 && crate::levels_liars::LEARNABLE.contains(&level) {
+            Variant::Learned
+        } else {
+            Variant::Original
+        }
+    }
+
+    /// Fold another profile's progress into this one. Nothing is ever lost by importing.
+    pub fn merge(&mut self, other: Profile) {
+        for (k, v) in other.bests {
+            if v.is_finite() && v > 0.0 {
+                self.submit(k, v);
+            }
+        }
+        for t in other.cleared {
+            if !self.cleared.contains(&t) {
+                self.cleared.push(t);
+            }
+        }
+        for a in other.achievements {
+            if !self.achievements.contains(&a) {
+                self.achievements.push(a);
+            }
+        }
+        for (k, n) in other.clears {
+            let mine = self.clears.entry(k).or_default();
+            *mine = (*mine).max(n);
+        }
+        self.lifetime_deaths = self.lifetime_deaths.max(other.lifetime_deaths);
+        if self.name.is_empty() {
+            self.name = other.name.chars().take(20).collect();
+        }
+    }
+
+    pub fn export(&self, path: &Path) -> Result<(), String> {
+        write_json(path, self)
+    }
+
+    pub fn import(&mut self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Err(format!("Nothing to import. Put your export file at {}", path.display()));
+        }
+        let other: Profile = read_json(path).map_err(|_| "That progress file is corrupted.".to_string())?;
+        if other.version == 0 || other.version > PROFILE_VERSION {
+            return Err("That file isn't a progress export from this version of the game.".into());
+        }
+        self.merge(other);
+        Ok(())
+    }
+
     pub fn level_key(tier: Tier, level: usize) -> String {
-        format!("{}/L{}", tier.name(), level + 1)
+        format!("{}/L{}", Self::board(tier), level + 1)
     }
     pub fn run_key(tier: Tier) -> String {
-        format!("{}/run", tier.name())
+        format!("{}/run", Self::board(tier))
+    }
+    /// Normal, Hard and Nightmare were rebuilt in v4, so they get fresh leaderboards.
+    fn board(tier: Tier) -> String {
+        match tier {
+            Tier::Normal | Tier::Hard | Tier::Nightmare => format!("{}@v4", tier.name()),
+            _ => tier.name().to_string(),
+        }
     }
     pub fn unlocked(&self, tier: Tier) -> bool {
         tier != Tier::Nightmare || self.cleared.contains(&Tier::Hard)
@@ -117,14 +183,19 @@ pub struct RunSave {
     /// Run-length encoded inputs: (bits, frames).
     pub inputs: Vec<(u8, u32)>,
     pub player: (f32, f32),
+    #[serde(default)]
+    pub variant: Variant,
+    /// The Narrator has replaced this level with his own.
+    #[serde(default)]
+    pub snapped: bool,
 }
 
 pub fn pack(i: Input) -> u8 {
-    i.left as u8 | (i.right as u8) << 1 | (i.jump_held as u8) << 2 | (i.jump_pressed as u8) << 3
+    i.left as u8 | (i.right as u8) << 1 | (i.jump_held as u8) << 2 | (i.jump_pressed as u8) << 3 | (i.act as u8) << 4
 }
 
 fn unpack(b: u8) -> Input {
-    Input { left: b & 1 != 0, right: b & 2 != 0, jump_held: b & 4 != 0, jump_pressed: b & 8 != 0 }
+    Input { left: b & 1 != 0, right: b & 2 != 0, jump_held: b & 4 != 0, jump_pressed: b & 8 != 0, act: b & 16 != 0 }
 }
 
 pub fn record(log: &mut Vec<(u8, u32)>, i: Input) {
@@ -155,6 +226,9 @@ impl RunSave {
             None => return Err("That save file is corrupted (no version number).".into()),
         }
         let s: RunSave = serde_json::from_value(value).map_err(|_| "That save file is corrupted (bad fields).".to_string())?;
+        if s.tier == Tier::Nightmare && s.level < 16 {
+            return Err("Nightmare was rebuilt in this update, so that old Nightmare save can't continue. Start a new one!".into());
+        }
         let frames: u64 = s.inputs.iter().map(|&(_, n)| n as u64).sum();
         if !s.tier.levels().contains(&s.level)
             || s.level_deaths.len() != s.tier.levels().len()
@@ -170,7 +244,7 @@ impl RunSave {
     /// Rebuild the world by replaying the attempt. `None` if it no longer lines up
     /// (for example, the level was edited since the save was made).
     pub fn replay(&self) -> Option<World> {
-        let mut w = World::new(self.level, self.attempt_deaths, self.tier);
+        let mut w = World::new(self.level, self.attempt_deaths, self.tier, self.variant);
         for &(bits, n) in &self.inputs {
             for _ in 0..n {
                 if w.outcome != Outcome::Playing {

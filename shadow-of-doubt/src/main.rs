@@ -2,10 +2,15 @@
 //!
 //! Move: A/D or Left/Right   Jump: Space/W/Up   Restart: R   Pause: Esc/P   Mute: M
 
+mod achievements;
 mod audio;
+mod card;
 mod difficulty;
 mod level;
 mod levels_extra;
+mod levels_hard;
+mod levels_liars;
+mod narrator;
 mod player;
 mod roast;
 mod save;
@@ -15,7 +20,7 @@ mod vfx;
 
 use audio::{Audio, Sfx};
 use difficulty::Tier;
-use level::{Cause, Outcome, World, DT};
+use level::{Cause, Outcome, Variant, World, DT};
 use macroquad::prelude::*;
 use player::Input;
 use save::{Profile, RunSave};
@@ -32,6 +37,8 @@ enum Screen {
     Playing,
     Paused,
     Summary,
+    Profile,
+    Achievements,
 }
 
 /// Everything that belongs to one run, from level one to the summary screen.
@@ -44,6 +51,9 @@ struct Run {
     causes: Vec<(Cause, u32)>,
     /// Runs resumed from a save can't set a full-run record.
     loaded: bool,
+    variant: Variant,
+    /// The Narrator has replaced the current level with his own.
+    snapped: bool,
 }
 
 impl Run {
@@ -56,6 +66,8 @@ impl Run {
             level_deaths: vec![0; tier.levels().len()],
             causes: Vec::new(),
             loaded: false,
+            variant: Variant::Original,
+            snapped: false,
         }
     }
 }
@@ -100,9 +112,25 @@ struct Game {
     cam_x: f32,
     look_ahead: f32,
     quit: bool,
+    narrator: narrator::Narrator,
+    /// Name being typed on the profile screen.
+    typing: Option<String>,
+    unlocked: Option<(&'static str, f32)>,
+    /// Draw the result card this frame and save it.
+    capture_card: bool,
 }
 
-const TITLE_ITEMS: [&str; 4] = ["New Game", "Load Game", "Settings", "Quit"];
+const TITLE_ITEMS: [&str; 6] = ["New Game", "Load Game", "Profile", "Achievements", "Settings", "Quit"];
+const PROFILE_ITEMS: [&str; 4] = ["Change Name", "Export Progress", "Import Progress", "Back"];
+
+fn progress_file() -> std::path::PathBuf {
+    let dir = if std::env::var_os("SHADOW_DATA_DIR").is_some() {
+        save::data_dir()
+    } else {
+        dirs::document_dir().filter(|p| p.is_dir()).unwrap_or_else(save::data_dir)
+    };
+    dir.join("shadow-of-doubt-progress.json")
+}
 const PAUSE_ITEMS: [&str; 7] =
     ["Resume", "Restart Level", "Restart Run", "Save Game", "Load Game", "Settings", "Quit to Title"];
 const JUMP_KEYS: [KeyCode; 3] = [KeyCode::Space, KeyCode::W, KeyCode::Up];
@@ -124,7 +152,7 @@ impl Game {
             cursor: 0,
             confirm: None,
             run: Run::new(Tier::Easy),
-            world: World::new(0, 0, Tier::Easy),
+            world: World::new(0, 0, Tier::Easy, level::Variant::Original),
             vfx: Vfx::new(),
             audio: Audio::new(),
             profile,
@@ -145,6 +173,77 @@ impl Game {
             cam_x: VW * 0.5,
             look_ahead: 0.0,
             quit: false,
+            narrator: narrator::Narrator::new(),
+            typing: None,
+            unlocked: None,
+            capture_card: false,
+        }
+    }
+
+    fn award(&mut self, ids: &[&'static str]) {
+        for &id in ids {
+            if !self.profile.achievements.iter().any(|a| a == id) {
+                self.profile.achievements.push(id.to_string());
+                if let Some(d) = achievements::ALL.iter().find(|d| d.id == id) {
+                    self.unlocked = Some((d.name, 3.5));
+                }
+            }
+        }
+    }
+
+    fn deaths_on_level(&self) -> u32 {
+        self.run.level_deaths[self.run.index - self.run.tier.levels().start]
+    }
+
+    fn update_profile_screen(&mut self) {
+        if let Some(name) = &mut self.typing {
+            while let Some(c) = get_char_pressed() {
+                if (c.is_ascii_alphanumeric() || " -_.".contains(c)) && name.len() < 20 {
+                    name.push(c);
+                }
+            }
+            if is_key_pressed(KeyCode::Backspace) {
+                name.pop();
+            }
+            if is_key_pressed(KeyCode::Escape) {
+                self.typing = None;
+            } else if is_key_pressed(KeyCode::Enter) {
+                self.profile.name = self.typing.take().unwrap_or_default().trim().to_string();
+                self.persist_profile();
+                self.click();
+            }
+            return;
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            self.click();
+            self.go(Screen::Title);
+            self.cursor = 2;
+        } else if self.navigate(PROFILE_ITEMS.len()) {
+            match self.cursor {
+                0 => {
+                    while get_char_pressed().is_some() {}
+                    self.typing = Some(self.profile.name.clone());
+                }
+                1 => {
+                    self.persist_profile();
+                    let path = progress_file();
+                    match self.profile.export(&path) {
+                        Ok(()) => self.say(true, format!("Exported to {}", path.display())),
+                        Err(e) => self.say(false, format!("Export failed: {e}")),
+                    }
+                }
+                2 => match self.profile.import(&progress_file()) {
+                    Ok(()) => {
+                        self.say(true, "Progress imported.");
+                        self.persist_profile();
+                    }
+                    Err(e) => self.say(false, e),
+                },
+                _ => {
+                    self.go(Screen::Title);
+                    self.cursor = 2;
+                }
+            }
         }
     }
 
@@ -174,9 +273,17 @@ impl Game {
     }
 
     fn load_level(&mut self, index: usize) {
+        let first_attempt = index != self.run.index || self.run.deaths == 0;
+        if index != self.run.index {
+            self.run.snapped = false;
+        }
         self.run.index = index;
+        self.run.variant = if self.run.snapped { Variant::Handmade } else { self.profile.variant_for(self.run.tier, index) };
+        if first_attempt || (self.run.snapped && self.deaths_on_level() == 50) {
+            self.narrator.level_started(index, self.run.variant, true, &self.profile.name);
+        }
         self.attempt_deaths = self.run.deaths;
-        self.world = World::new(index, self.run.deaths, self.run.tier);
+        self.world = World::new(index, self.run.deaths, self.run.tier, self.run.variant);
         self.inputs.clear();
         self.reset_presentation();
     }
@@ -210,6 +317,14 @@ impl Game {
             None => self.run.causes.push((cause, 1)),
         }
         self.death_line = Some((roast::death_line(cause), 1.8));
+        self.profile.lifetime_deaths += 1;
+        let here = self.run.level_deaths[slot];
+        self.narrator.died(here, &self.profile.name);
+        if here >= 50 {
+            self.run.snapped = true;
+        }
+        self.award(&achievements::for_death(cause, self.run.index, here, self.profile.lifetime_deaths));
+        self.persist_profile();
         self.audio.play(Sfx::Death, &self.profile.settings);
     }
 
@@ -224,11 +339,17 @@ impl Game {
 
     fn win_level(&mut self) {
         self.clearing = CLEAR_TIME;
-        let key = Profile::level_key(self.run.tier, self.run.index);
-        if self.profile.submit(key, self.world.time as f64) {
-            self.new_level_best = true;
-            self.persist_profile();
+        self.award(&achievements::for_clear(self.run.variant, self.deaths_on_level(), self.world.time));
+        self.narrator.won(&self.profile.name);
+        // Only the original layout counts for best times, so records stay comparable.
+        if self.run.variant == Variant::Original {
+            let key = Profile::level_key(self.run.tier, self.run.index);
+            self.new_level_best = self.profile.submit(key, self.world.time as f64);
         }
+        if self.run.variant != Variant::Handmade && !self.run.loaded {
+            *self.profile.clears.entry(format!("L{}", self.run.index + 1)).or_default() += 1;
+        }
+        self.persist_profile();
         self.audio.play(Sfx::Win, &self.profile.settings);
     }
 
@@ -236,6 +357,7 @@ impl Game {
         let tier = self.run.tier;
         let previous_best = self.profile.bests.get(&Profile::run_key(tier)).copied();
         let new_best = !self.run.loaded && self.profile.submit(Profile::run_key(tier), self.run.time);
+        self.award(&[achievements::for_tier(tier)]);
         if !self.profile.cleared.contains(&tier) {
             self.profile.cleared.push(tier);
         }
@@ -273,6 +395,8 @@ impl Game {
             attempt_deaths: self.attempt_deaths,
             inputs: self.inputs.clone(),
             player: (self.world.player.pos.x, self.world.player.pos.y),
+            variant: self.run.variant,
+            snapped: self.run.snapped,
         };
         match s.write(&self.data_dir) {
             Ok(()) => self.say(true, format!("Game saved. Level {}, {} deaths.", s.level + 1, s.deaths)),
@@ -291,6 +415,8 @@ impl Game {
         self.run.time = s.run_time;
         self.run.level_deaths = s.level_deaths.clone();
         self.run.loaded = true;
+        self.run.variant = s.variant;
+        self.run.snapped = s.snapped;
         self.summary = None;
         self.death_line = None;
         match s.replay() {
@@ -344,7 +470,13 @@ impl Game {
                 self.message = None;
             }
         }
-        if is_key_pressed(KeyCode::M) {
+        if let Some((_, t)) = &mut self.unlocked {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.unlocked = None;
+            }
+        }
+        if is_key_pressed(KeyCode::M) && self.typing.is_none() {
             self.profile.settings.muted ^= true;
             self.audio.apply(&self.profile.settings);
             let muted = self.profile.settings.muted;
@@ -361,7 +493,9 @@ impl Game {
                             self.cursor = 1;
                         }
                         1 => self.load_game(),
-                        2 => self.go(Screen::Settings { from_pause: false }),
+                        2 => self.go(Screen::Profile),
+                        3 => self.go(Screen::Achievements),
+                        4 => self.go(Screen::Settings { from_pause: false }),
                         _ => self.quit = true,
                     }
                 }
@@ -380,6 +514,14 @@ impl Game {
                 }
             }
             Screen::Settings { from_pause } => self.update_settings(from_pause),
+            Screen::Profile => self.update_profile_screen(),
+            Screen::Achievements => {
+                if pressed(&[KeyCode::Escape, KeyCode::Enter]) {
+                    self.click();
+                    self.go(Screen::Title);
+                    self.cursor = 3;
+                }
+            }
             Screen::Paused => {
                 if pressed(&[KeyCode::Escape, KeyCode::P]) {
                     self.click();
@@ -404,6 +546,7 @@ impl Game {
                         5 => self.go(Screen::Settings { from_pause: true }),
                         _ => {
                             self.audio.silence_effects();
+                            self.persist_profile();
                             self.go(Screen::Title);
                         }
                     }
@@ -412,6 +555,10 @@ impl Game {
             Screen::Summary => {
                 if let Some(s) = &mut self.summary {
                     s.age += dt;
+                    if is_key_pressed(KeyCode::C) {
+                        self.capture_card = true;
+                        return;
+                    }
                     if s.age > 1.2 && pressed(&[KeyCode::Space, KeyCode::Enter, KeyCode::Escape]) {
                         self.click();
                         self.go(Screen::Title);
@@ -436,7 +583,7 @@ impl Game {
     }
 
     fn update_settings(&mut self, from_pause: bool) {
-        const ROWS: usize = 5; // master, sfx, music, mute, back
+        const ROWS: usize = 6; // master, sfx, music, mute, narrator, back
         let before = self.cursor;
         let chosen = self.navigate(ROWS);
         let step = pressed(&[KeyCode::Right, KeyCode::D]) as i8 - pressed(&[KeyCode::Left, KeyCode::A]) as i8;
@@ -455,10 +602,13 @@ impl Game {
             self.profile.settings.muted ^= true;
             self.audio.apply(&self.profile.settings);
         }
-        if is_key_pressed(KeyCode::Escape) || (chosen && self.cursor == 4) {
+        if chosen && self.cursor == 4 {
+            self.profile.settings.narrator ^= true;
+        }
+        if is_key_pressed(KeyCode::Escape) || (chosen && self.cursor == 5) {
             self.persist_profile();
             self.go(if from_pause { Screen::Paused } else { Screen::Title });
-            self.cursor = if from_pause { 5 } else { 2 };
+            self.cursor = if from_pause { 5 } else { 4 };
         }
     }
 
@@ -478,6 +628,8 @@ impl Game {
             return;
         }
         self.run.time += dt as f64;
+        let moving = down(&[KeyCode::A, KeyCode::D, KeyCode::Left, KeyCode::Right]) || down(&JUMP_KEYS);
+        self.narrator.update(dt, &self.world, moving, &self.profile.name);
 
         if self.dying > 0.0 {
             self.dying -= dt;
@@ -514,6 +666,7 @@ impl Game {
             right: down(&[KeyCode::D, KeyCode::Right]),
             jump_held: can_jump && down(&JUMP_KEYS),
             jump_pressed: false,
+            act: is_key_down(KeyCode::F),
         };
 
         self.accumulator += dt;
@@ -544,7 +697,8 @@ impl Game {
         self.vfx.shake = self.vfx.shake.max(std::mem::take(&mut self.world.rumble));
 
         let p = &self.world.player;
-        let wanted = (p.vel.x / 260.0) * 90.0;
+        // On one level the cameraman looks the wrong way.
+        let wanted = if self.world.level.extras.camera_liar { -p.facing * 330.0 } else { (p.vel.x / 260.0) * 90.0 };
         self.look_ahead += (wanted - self.look_ahead) * (1.0 - (-2.5 * dt).exp());
         let goal = self.camera_goal();
         self.cam_x += (goal - self.cam_x) * (1.0 - (-6.0 * dt).exp());
@@ -601,10 +755,16 @@ impl Game {
             Screen::Difficulty => ui::difficulty(self),
             Screen::Settings { .. } => ui::settings(self),
             Screen::Paused => ui::pause(self),
+            Screen::Summary if self.capture_card => card::draw(self),
             Screen::Summary => ui::summary(self),
+            Screen::Profile => ui::profile(self),
+            Screen::Achievements => ui::achievements(self),
             Screen::Playing => {}
         }
-        ui::message(self);
+        if !self.capture_card {
+            ui::message(self);
+            ui::unlocked(self);
+        }
         set_default_camera();
     }
 }
@@ -631,6 +791,13 @@ async fn main() {
             break;
         }
         game.draw();
+        if game.capture_card {
+            game.capture_card = false;
+            match card::capture(&game) {
+                Ok(path) => game.say(true, format!("Result card saved to {}", path.display())),
+                Err(e) => game.say(false, format!("Couldn't save the card: {e}")),
+            }
+        }
         next_frame().await;
     }
 }

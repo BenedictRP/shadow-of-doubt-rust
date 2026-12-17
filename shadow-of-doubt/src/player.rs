@@ -26,6 +26,8 @@ pub struct Input {
     pub right: bool,
     pub jump_held: bool,
     pub jump_pressed: bool,
+    /// The F key. It does nothing good.
+    pub act: bool,
 }
 
 #[derive(Clone, Debug)]

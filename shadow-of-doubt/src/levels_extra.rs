@@ -35,28 +35,6 @@ pub fn keep_moving() -> Level {
     l
 }
 
-pub fn deja_vu() -> Level {
-    let mut l = empty("Deja Vu", 1250.0, vec2(90.0, 390.0), door(1080.0, 420.0));
-    l.platforms = vec![
-        solid("wall", 600.0, 428.0, 40.0, 400.0),
-        ground(-400.0, 420.0, 900.0),
-        ground(600.0, 420.0, 1100.0),
-        solid("", 500.0, 510.0, 100.0, 300.0),
-        left_wall(),
-        solid("", 270.0, -400.0, 70.0, 540.0),
-        solid("", 562.0, -400.0, 38.0, 540.0),
-        solid("", 800.0, -400.0, 90.0, 525.0),
-    ];
-    l.spikes = vec![spikes(500.0, 482.0, 100.0, 28.0, Dir::Up)];
-    // Same room as level 1. This time it's the short hop that gets punished.
-    l.triggers = vec![Zone::new(
-        Rect::new(522.0, 354.0, 46.0, 70.0),
-        Cond::Enter,
-        vec![A::SlideEntity { id: "wall", path: vec![wp(0.0, 600.0, 342.0, 5000.0, 0.0)] }],
-    )];
-    l
-}
-
 pub fn going_up() -> Level {
     let mut l = empty("Going Up", 1350.0, vec2(70.0, 390.0), door(1200.0, 230.0));
     l.platforms = vec![
@@ -106,24 +84,6 @@ pub fn rain_check() -> Level {
             vec![A::DropPlatform { id, delay: 0.32, speed: 120.0, accel: 3200.0, to_y: 370.0 }],
         ));
     }
-    l
-}
-
-pub fn left_is_right() -> Level {
-    let mut l = empty("Left Is Right", 2100.0, vec2(190.0, 390.0), door(1940.0, 420.0));
-    l.platforms = vec![
-        ground(-900.0, 420.0, 1830.0),
-        ground(1020.0, 420.0, 1700.0),
-        solid("", 1450.0, 372.0, 54.0, 48.0),
-    ];
-    l.spikes = vec![spikes(650.0, 398.0, 54.0, 22.0, Dir::Up)];
-    let (wall, spawn) = chaser(195.0, 0.6);
-    l.spikes.push(wall);
-    l.triggers = vec![Zone::new(
-        Rect::new(430.0, -200.0, 40.0, 700.0),
-        Cond::Enter,
-        vec![A::InvertControls(true), spawn],
-    )];
     l
 }
 

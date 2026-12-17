@@ -7,6 +7,8 @@ pub enum Tier {
     Normal,
     Hard,
     Nightmare,
+    Liars,
+    Paranoia,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -20,7 +22,7 @@ pub struct Rules {
 }
 
 impl Tier {
-    pub const ALL: [Tier; 5] = [Tier::Story, Tier::Easy, Tier::Normal, Tier::Hard, Tier::Nightmare];
+    pub const ALL: [Tier; 7] = [Tier::Story, Tier::Easy, Tier::Normal, Tier::Hard, Tier::Nightmare, Tier::Liars, Tier::Paranoia];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -29,6 +31,8 @@ impl Tier {
             Tier::Normal => "NORMAL",
             Tier::Hard => "HARD",
             Tier::Nightmare => "NIGHTMARE",
+            Tier::Liars => "LIARS",
+            Tier::Paranoia => "PARANOIA",
         }
     }
 
@@ -36,9 +40,11 @@ impl Tier {
         match self {
             Tier::Story => "Levels 1-8. Slow traps, generous jumps, hints. For sightseeing.",
             Tier::Easy => "Levels 1-8. The original betrayal, as intended.",
-            Tier::Normal => "Levels 9-12. New traps. They have learned from you.",
-            Tier::Hard => "Levels 13-16. Faster traps, less coyote time, no mercy.",
-            Tier::Nightmare => "All 16. Faster again, frame-tight jumps, and a countdown on every level.",
+            Tier::Normal => "Levels 9-12. Faster traps, and the floor bites back when you land.",
+            Tier::Hard => "Levels 13-16. Much faster traps, almost no coyote time, no mercy.",
+            Tier::Nightmare => "Levels 29-36. Eight levels found nowhere else. Frame-tight, on a countdown.",
+            Tier::Liars => "Levels 17-22. Nothing on screen is obligated to tell you the truth.",
+            Tier::Paranoia => "Levels 23-28. It's not paranoia if the game is actually out to get you.",
         }
     }
 
@@ -48,7 +54,9 @@ impl Tier {
             Tier::Story | Tier::Easy => 0..8,
             Tier::Normal => 8..12,
             Tier::Hard => 12..16,
-            Tier::Nightmare => 0..16,
+            Tier::Nightmare => 28..36,
+            Tier::Liars => 16..22,
+            Tier::Paranoia => 22..28,
         }
     }
 
@@ -57,9 +65,10 @@ impl Tier {
         match self {
             Tier::Story => Rules { hints: true, ..r(0.18, 0.16, 0.75) },
             Tier::Easy => r(0.10, 0.10, 1.0),
-            Tier::Normal => r(0.09, 0.09, 1.0),
-            Tier::Hard => r(0.07, 0.08, 1.12),
-            Tier::Nightmare => Rules { time_limited: true, ..r(0.05, 0.06, 1.18) },
+            Tier::Normal => r(0.06, 0.06, 1.15),
+            Tier::Hard => r(0.045, 0.05, 1.22),
+            Tier::Nightmare => Rules { time_limited: true, ..r(0.035, 0.04, 1.25) },
+            Tier::Liars | Tier::Paranoia => Rules { time_limited: true, ..r(0.09, 0.09, 1.0) },
         }
     }
 }

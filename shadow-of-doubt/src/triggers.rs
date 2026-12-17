@@ -22,6 +22,10 @@ pub enum TriggerAction {
     MoveDoor { to: Vec2, speed: f32 },
     /// Rip a HUD label off the screen: it wobbles, then becomes the hazard `id`.
     DropHudElement { id: &'static str, wobble: f32, accel: f32, to_y: f32 },
+    /// Make hidden spikes punch out of the floor. They become deadly after `arm` seconds.
+    PopSpikes { id: &'static str, arm: f32 },
+    /// Lock the player in place (traps keep moving). With `fake_death`, it plays dead.
+    Freeze { delay: f32, secs: f32, fake_death: bool },
     /// Reveal that something which looked deadly was only scenery.
     FakeHazard { id: &'static str },
 }
@@ -36,6 +40,8 @@ pub enum Cond {
     StandOn(&'static str),
     /// Player touches the exit door (the zone is ignored).
     TouchDoor,
+    /// Player lands (was airborne, now grounded) inside the zone.
+    Land,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +77,7 @@ pub fn process(w: &mut World, jumped: bool) {
             Cond::JumpIn => jumped && hits(&t.rect, &body),
             Cond::StandOn(id) => w.player.standing_on == Some(id) && hits(&t.rect, &body),
             Cond::TouchDoor => touching_door,
+            Cond::Land => w.landed && hits(&t.rect, &body),
         };
         if hit {
             t.fired = true;
@@ -140,6 +147,19 @@ fn apply(w: &mut World, action: TriggerAction) {
                 let to = Vec2::new(h.rect.x, to_y);
                 h.motion = Motion::new(vec![Waypoint { delay: wobble, to, speed: 40.0, accel }]);
             }
+        }
+        TriggerAction::PopSpikes { id, arm } => {
+            for s in w.level.spikes.iter_mut().filter(|s| s.id == id) {
+                s.active = true;
+                s.arm = arm;
+                s.arm_total = arm;
+            }
+            w.rumble = w.rumble.max(0.15);
+        }
+        TriggerAction::Freeze { delay, secs, fake_death } => {
+            w.freeze_delay = delay;
+            w.freeze = secs;
+            w.fake_death = fake_death;
         }
         TriggerAction::FakeHazard { id } => {
             for f in w.level.fake_elements.iter_mut().filter(|f| f.id == id) {
