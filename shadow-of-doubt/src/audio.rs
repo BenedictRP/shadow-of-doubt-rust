@@ -20,14 +20,17 @@ pub enum Sfx {
     Trap,
     Click,
     Win,
+    Thud,
+    Eyes,
+    Land,
 }
 
-const NAMES: [&str; 6] = ["music", "jump", "death", "trap", "click", "win"];
+const NAMES: [&str; 9] = ["music", "jump", "death", "trap", "click", "win", "thud", "eyes", "land"];
 const RATE: u32 = 44_100;
 
 pub struct Audio {
     rx: Receiver<(usize, Vec<u8>)>,
-    sounds: [Option<Sound>; 6],
+    sounds: [Option<Sound>; 9],
     music_started: bool,
 }
 
@@ -36,7 +39,7 @@ impl Audio {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             // Effects first (they're tiny), music last.
-            for i in [1, 2, 3, 4, 5, 0] {
+            for i in [1, 2, 3, 4, 5, 6, 7, 8, 0] {
                 let wav = find_override(NAMES[i])
                     .and_then(|p| match decode_to_wav(&p) {
                         Ok(w) => Some(w),
@@ -215,6 +218,25 @@ fn synth(which: usize) -> Vec<f32> {
                 low * (t * 40.0).min(1.0) * (-t * 6.0).exp() * 1.6 + (TAU * 62.0 * t).sin() * (-t * 9.0).exp() * 0.3
             })
         }
+        "thud" => {
+            let mut low = 0.0f32;
+            render(0.8, &mut |t| {
+                low += (noise() - low) * 0.03;
+                (TAU * (70.0 - 30.0 * t) * t).sin() * (-t * 5.5).exp() * 0.7 + low * (-t * 9.0).exp() * 1.4
+            })
+        }
+        "eyes" => render(2.4, &mut |t| {
+            // Two detuned low tones swelling in, then fading: something large inhaling.
+            let swell = (t / 1.6).min(1.0).powi(2) * (-(t - 1.6).max(0.0) * 3.0).exp();
+            ((TAU * 41.0 * t).sin() + (TAU * 43.5 * t).sin() + 0.4 * (TAU * 82.0 * t).sin()) * swell * 0.22
+        }),
+        "land" => {
+            let mut low = 0.0f32;
+            render(0.12, &mut |t| {
+                low += (noise() - low) * 0.12;
+                low * (-t * 40.0).exp() * 0.5
+            })
+        }
         "click" => render(0.06, &mut |t| (TAU * 720.0 * t).sin() * (-t * 85.0).exp() * 0.25),
         "win" => render(1.3, &mut |t| {
             [220.0, 329.63, 440.0, 523.25]
@@ -230,7 +252,32 @@ fn synth(which: usize) -> Vec<f32> {
             // 32-second loop: a low minor drone and a sparse music-box line.
             // All drone frequencies complete whole cycles in 32s, so the loop is seamless.
             let notes = [440.0, 523.25, 493.88, 329.63, 349.23, 440.0, 415.30, 329.63];
+            let mut wind = 0.0f32;
+            let mut wind2 = 0.0f32;
             render(32.0, &mut |t| {
+                // Wind: noise through two slow filters, swelling and dying twice per loop (silent at the seam).
+                wind += (noise() - wind) * 0.012;
+                wind2 += (wind - wind2) * 0.05;
+                let gust = 0.5 - 0.5 * (TAU * t / 16.0).cos();
+                let air = (wind * 0.5 + wind2 * 2.2) * gust * 0.55;
+                // A thin pad high above the drone, drifting in and out.
+                let pad_swell = (0.5 - 0.5 * (TAU * t / 32.0).cos()).powi(2);
+                let pad = ((TAU * (440.0f32 * 32.0).round() / 32.0 * t).sin() + (TAU * (443.0f32 * 32.0).round() / 32.0 * t).sin()) * 0.012 * pad_swell;
+                // Distant drips and creaks at fixed moments.
+                let mut extra = 0.0;
+                for (at, hz) in [(5.3f32, 1480.0f32), (13.1, 1180.0), (21.7, 1660.0), (28.4, 1320.0)] {
+                    let u = t - at;
+                    if u > 0.0 {
+                        extra += (TAU * hz * u).sin() * (-u * 28.0).exp() * 0.05 + (TAU * hz * 0.5 * (u - 0.22).max(0.0)).sin() * (-(u - 0.22).max(0.0) * 20.0).exp() * if u > 0.22 { 0.02 } else { 0.0 };
+                    }
+                }
+                for at in [9.0f32, 24.5] {
+                    let u = t - at;
+                    if (0.0..1.6).contains(&u) {
+                        let env = (u * 6.0).min(1.0) * (-(u - 0.3).max(0.0) * 2.5).exp();
+                        extra += (TAU * (95.0 - 22.0 * u) * u).sin() * env * 0.05 * (0.6 + 0.4 * (TAU * 9.0 * u).sin());
+                    }
+                }
                 let snap = |hz: f32| (hz * 32.0).round() / 32.0;
                 let swell = 0.65 + 0.35 * (TAU * t / 16.0).sin();
                 let drone = [(55.0, 0.16), (82.41, 0.09), (110.3, 0.06), (130.81, 0.035)]
@@ -245,7 +292,7 @@ fn synth(which: usize) -> Vec<f32> {
                     * (-u * 1.9).exp()
                     * (u * 200.0).min(1.0)
                     * 0.085;
-                drone + bell
+                drone + bell + air + pad + extra
             })
         }
     }

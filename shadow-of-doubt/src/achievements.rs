@@ -26,7 +26,7 @@ pub const ALL: [Def; 20] = [
     a("broke_him", "You Broke Him", "Die 50 times on one level"),
     a("learned", "Adaptive Difficulty", "Beat a trap that learned from you"),
     a("flawless", "Suspicious", "Clear any level without dying on it"),
-    a("speed", "Blink", "Clear any level in under 5 seconds"),
+    a("speed", "Blink", "Clear any level in under 20 seconds"),
     a("story", "Tourist", "Finish Story"),
     a("easy", "Betrayed", "Finish Easy"),
     a("normal", "Still Trusting", "Finish Normal"),
@@ -67,7 +67,7 @@ pub fn for_clear(variant: Variant, on_this_level: u32, secs: f32) -> Vec<&'stati
     if on_this_level == 0 && variant != Variant::Handmade {
         out.push("flawless");
     }
-    if secs < 5.0 && variant != Variant::Handmade {
+    if secs < 20.0 && variant != Variant::Handmade {
         out.push("speed");
     }
     out

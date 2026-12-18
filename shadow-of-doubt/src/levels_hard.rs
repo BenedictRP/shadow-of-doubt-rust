@@ -256,3 +256,18 @@ pub fn the_way_back() -> Level {
     ];
     l
 }
+
+/// Nightmare 9. Long and fairly plain, because the danger is coming from above.
+pub fn the_narrator() -> Level {
+    let mut l = flat("The Narrator", 5200.0, 5020.0);
+    for x in [1100.0, 1980.0, 3050.0, 4060.0] {
+        l.spikes.push(spikes(x, 399.0, 38.0, 21.0, Dir::Up));
+    }
+    for a in [1500.0, 2720.0, 3600.0] {
+        pit(&mut l, a, a + 84.0, true);
+    }
+    // One last thing, after he's said he's done.
+    ambush(&mut l, 4780.0, 112.0);
+    l.extras.boss = Some(crate::boss::Boss::default());
+    l
+}

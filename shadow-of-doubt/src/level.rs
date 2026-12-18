@@ -10,7 +10,7 @@ use crate::player::{hits, Input, Player, SIZE};
 use crate::triggers::{self, Cond, TriggerAction as A, TriggerZone as Zone};
 
 pub const DT: f32 = 1.0 / 60.0;
-pub const LEVEL_COUNT: usize = 36;
+pub const LEVEL_COUNT: usize = 45;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Variant {
@@ -53,6 +53,7 @@ pub struct Extras {
     /// Doors that bite.
     pub teeth: Vec<Rect>,
     pub prompt: Option<Prompt>,
+    pub boss: Option<crate::boss::Boss>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +99,10 @@ impl Motion {
     pub fn new(path: Vec<Waypoint>) -> Self {
         let (wait, speed) = path.first().map_or((0.0, 0.0), |w| (w.delay, w.speed));
         Self { path, index: 0, wait, speed }
+    }
+
+    pub fn shift(&mut self, dx: f32) {
+        self.path.iter_mut().for_each(|w| w.to.x += dx);
     }
 
     pub fn moving(&self) -> bool {
@@ -268,7 +273,13 @@ pub struct World {
     pub freeze: f32,
     pub fake_death: bool,
     pub cause: Option<Cause>,
+    /// Where the thing that killed the player is, for the death spotlight.
+    pub killer: Option<Rect>,
     pub time_limit: Option<f32>,
+    /// Where this level's checkpoint stands, and whether it has been reached.
+    pub checkpoint: Option<f32>,
+    pub checkpoint_hit: bool,
+    index: usize,
     /// Set by the sim, drained by the game loop (for sound effects).
     pub jumped: bool,
     pub trap_fired: bool,
@@ -282,6 +293,21 @@ pub struct World {
 
 impl World {
     pub fn new(index: usize, deaths: u32, tier: Tier, variant: Variant) -> Self {
+        Self::create(index, deaths, tier, variant, Some(0))
+    }
+
+    /// `shuffle` picks the arrangement of the traps after the checkpoint.
+    pub fn shuffled(index: usize, deaths: u32, tier: Tier, variant: Variant, shuffle: u32) -> Self {
+        Self::create(index, deaths, tier, variant, Some(shuffle))
+    }
+
+    /// The level without its gauntlet, for tests that target one specific trap.
+    #[cfg(test)]
+    pub fn bare(index: usize, deaths: u32, tier: Tier, variant: Variant) -> Self {
+        Self::create(index, deaths, tier, variant, None)
+    }
+
+    fn create(index: usize, deaths: u32, tier: Tier, variant: Variant, gauntlet: Option<u32>) -> Self {
         let mut level = build(index, deaths);
         match variant {
             Variant::Original => {}
@@ -290,17 +316,28 @@ impl World {
             }
             Variant::Handmade => level = liars::handmade(),
         }
+        let mut checkpoint = None;
+        if index == crate::boss::INDEX {
+            checkpoint = Some(crate::boss::CHECKPOINT);
+        } else if let Some(shuffle) = gauntlet.filter(|_| variant != Variant::Handmade) {
+            crate::gauntlet::apply(index, shuffle, &mut level);
+            checkpoint = Some(crate::gauntlet::checkpoint_x(index));
+        }
         let rules = tier.rules();
         hard::aim(index, &mut level, rules.trap_speed);
         let player = Player::new(level.spawn, &rules);
         Self {
-            time_limit: rules.time_limited.then_some(TIME_LIMITS[index]),
+            time_limit: rules.time_limited.then_some(TIME_LIMITS[index] + crate::gauntlet::extra_time(index)),
+            checkpoint,
+            checkpoint_hit: false,
+            index,
             rules,
             landed: false,
             freeze_delay: 0.0,
             freeze: 0.0,
             fake_death: false,
             cause: None,
+            killer: None,
             jumped: false,
             trap_fired: false,
             level,
@@ -361,10 +398,11 @@ impl World {
                 }
             }
             let body = self.player.rect();
-            let squashed = self.level.platforms.iter().any(|q| {
+            let squashed = self.level.platforms.iter().find(|q| {
                 q.rect.intersect(body).is_some_and(|o| o.w > 4.0 && o.h > 4.0)
             });
-            if squashed {
+            if let Some(q) = squashed {
+                self.killer = Some(q.rect);
                 self.kill(Cause::Crushed);
                 return;
             }
@@ -382,6 +420,14 @@ impl World {
         self.landed = self.player.grounded && !was_grounded;
         self.jumped |= jumped;
 
+        if let Some(x) = self.checkpoint.filter(|_| !self.checkpoint_hit) {
+            if self.player.grounded && self.player.pos.x >= x {
+                self.checkpoint_hit = true;
+                let guaranteed = self.time + TIME_LIMITS[self.index] + crate::gauntlet::time_after_checkpoint(self.index);
+                self.time_limit = self.time_limit.map(|t| t.max(guaranteed));
+            }
+        }
+
         // 3. Traps.
         triggers::process(self, jumped);
 
@@ -389,12 +435,14 @@ impl World {
         let body = self.player.rect();
         let mut solidified = Vec::new();
         let mut killed = None;
+        let mut killer = None;
         let ex = &mut self.level.extras;
         if ex.shield_bait && input.act {
             killed = Some(Cause::Gullible);
         }
-        if ex.teeth.iter().any(|r| hits(&Rect::new(r.x + 5.0, r.y + 6.0, r.w - 10.0, r.h - 12.0), &body)) {
+        if let Some(r) = ex.teeth.iter().find(|r| hits(&Rect::new(r.x + 5.0, r.y + 6.0, r.w - 10.0, r.h - 12.0), &body)) {
             killed = Some(Cause::Teeth);
+            killer = Some(*r);
         }
         for f in &mut ex.flags {
             if f.boom > 0.0 {
@@ -410,10 +458,17 @@ impl World {
                         self.rumble = self.rumble.max(0.35);
                         if (f.rect.center() - self.player.center()).length() < 230.0 {
                             killed = Some(Cause::Explosion);
+                            killer = Some(f.rect);
                         }
                     }
                 }
                 None => {}
+            }
+        }
+        if let Some(b) = ex.boss.as_mut() {
+            if let Some(r) = b.step(&self.player, trap_dt) {
+                killed = Some(Cause::Object);
+                killer = Some(r);
             }
         }
         if ex.red_light {
@@ -421,6 +476,7 @@ impl World {
             let moving = self.player.vel.x.abs() > 30.0 || !self.player.grounded;
             if light.red && light.t > 0.4 && moving {
                 killed = Some(Cause::Liar);
+                killer = None;
             }
         }
         for h in self.level.moving_hazards.iter_mut().filter(|h| h.active) {
@@ -430,6 +486,7 @@ impl World {
             let hit = Rect::new(h.rect.x + 4.0, h.rect.y + 4.0, h.rect.w - 8.0, h.rect.h - 6.0);
             if h.arming <= 0.0 && hits(&hit, &body) {
                 killed = Some(if matches!(h.look, HazardLook::Crusher) { Cause::Crushed } else { Cause::Object });
+                killer = Some(h.rect);
             }
             if done && h.solidify {
                 h.active = false;
@@ -455,10 +512,12 @@ impl World {
             s.arm = (s.arm - trap_dt).max(0.0);
             if s.arm <= 0.0 && hits(&s.hitbox(), &body) {
                 killed = Some(Cause::Spikes);
+                killer = Some(s.rect);
             }
         }
         if let Some(c) = killed {
             self.kill(c);
+            self.killer = killer;
         }
 
         for f in self.level.fake_elements.iter_mut().filter(|f| f.revealed) {
@@ -594,14 +653,17 @@ fn build_base(index: usize, deaths: u32) -> Level {
         32 => hard::thin_ice(),
         33 => hard::crossfire(),
         34 => hard::wrong_hands(),
-        _ => hard::the_way_back(),
+        35 => hard::the_way_back(),
+        crate::boss::INDEX => hard::the_narrator(),
+        n => crate::levels_story::build(n - 36),
     }
 }
 
 /// Nightmare-only countdown for each level, in seconds.
 pub const TIME_LIMITS: [f32; LEVEL_COUNT] = [9.0, 13.0, 10.0, 10.0, 13.0, 17.0, 11.0, 13.0, 9.0, 9.0, 11.0, 14.0, 14.0, 14.0, 13.0, 22.0,
     40.0, 25.0, 25.0, 25.0, 28.0, 25.0, 30.0, 25.0, 28.0, 28.0, 30.0, 45.0,
-    17.0, 17.0, 18.0, 17.0, 15.0, 17.0, 17.0, 25.0];
+    17.0, 17.0, 18.0, 17.0, 15.0, 17.0, 17.0, 25.0,
+    60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0];
 
 // ---------------------------------------------------------------------------
 // The levels

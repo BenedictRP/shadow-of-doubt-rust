@@ -1,7 +1,10 @@
 [package]
 name = "shadow-of-doubt"
-version = "0.6.0"
+version = "1.1.0"
 edition = "2021"
+authors = ["Benedict Stephen C. Elevazo"]
+license-file = "LICENSE"
+publish = false
 
 [dependencies]
 macroquad = { version = "0.4", features = ["audio"] }
@@ -20,6 +23,7 @@ opt-level = 3
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 # Stops Cargo from looking for a Cargo.toml in parent folders (e.g. Downloads).
 [workspace]

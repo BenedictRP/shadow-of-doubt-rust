@@ -29,11 +29,12 @@ pub struct Settings {
     pub sfx: u8,
     pub music: u8,
     pub muted: bool,
+    pub shake: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { narrator: true, master: 8, sfx: 8, music: 6, muted: false }
+        Self { narrator: true, master: 8, sfx: 8, music: 6, muted: false, shake: true }
     }
 }
 
@@ -67,6 +68,9 @@ pub struct Profile {
     pub lifetime_deaths: u32,
     /// Times each level has been beaten; feeds "traps that learn".
     pub clears: BTreeMap<String, u32>,
+    /// Run id -> most deaths that run has ever had, per level. Lives outside the save
+    /// files so that loading an older save can't take deaths back.
+    pub run_deaths: BTreeMap<String, Vec<u32>>,
 }
 
 impl Profile {
@@ -106,6 +110,13 @@ impl Profile {
         }
     }
 
+    pub fn remember_deaths(&mut self, run: u64, level_deaths: &[u32]) {
+        self.run_deaths.insert(format!("{run:020}"), level_deaths.to_vec());
+        while self.run_deaths.len() > 200 {
+            self.run_deaths.pop_first();
+        }
+    }
+
     pub fn export(&self, path: &Path) -> Result<(), String> {
         write_json(path, self)
     }
@@ -128,15 +139,17 @@ impl Profile {
     pub fn run_key(tier: Tier) -> String {
         format!("{}/run", Self::board(tier))
     }
-    /// Normal, Hard and Nightmare were rebuilt in v4, so they get fresh leaderboards.
+    /// Every level got longer in v8, so every tier gets a fresh leaderboard.
     fn board(tier: Tier) -> String {
         match tier {
-            Tier::Normal | Tier::Hard | Tier::Nightmare => format!("{}@v4", tier.name()),
-            _ => tier.name().to_string(),
+            Tier::Story | Tier::Easy => format!("{}@v8", tier.name()),
+            Tier::Nightmare => format!("{}@v11", tier.name()),
+            _ => format!("{}@v9", tier.name()),
         }
     }
     pub fn unlocked(&self, tier: Tier) -> bool {
-        tier != Tier::Nightmare || self.cleared.contains(&Tier::Hard)
+        // Anything already beaten stays open, whatever the order it was done in.
+        self.cleared.contains(&tier) || tier.requires().is_none_or(|r| self.cleared.contains(&r))
     }
     /// Records `secs` if it beats the stored best. Returns true if it did.
     pub fn submit(&mut self, key: String, secs: f64) -> bool {
@@ -189,7 +202,20 @@ pub struct RunSave {
     /// The Narrator has replaced this level with his own.
     #[serde(default)]
     pub snapped: bool,
+    /// The run was resumed from a manual save, so it can't set a full-run record.
+    #[serde(default)]
+    pub loaded: bool,
+    /// Which run this is. 0 in saves from before v10.
+    #[serde(default)]
+    pub run_id: u64,
+    #[serde(default)]
+    pub shuffle: u32,
+    /// Inputs from the start of the level up to the checkpoint, once it has been reached.
+    #[serde(default)]
+    pub checkpoint: Option<Vec<(u8, u32)>>,
 }
+
+pub const AUTOSAVE: &str = "autosave.json";
 
 pub fn pack(i: Input) -> u8 {
     i.left as u8 | (i.right as u8) << 1 | (i.jump_held as u8) << 2 | (i.jump_pressed as u8) << 3 | (i.act as u8) << 4
@@ -209,12 +235,21 @@ pub fn record(log: &mut Vec<(u8, u32)>, i: Input) {
 
 impl RunSave {
     pub fn write(&mut self, dir: &Path) -> Result<(), String> {
-        self.version = SAVE_VERSION;
-        write_json(&dir.join("savegame.json"), self)
+        self.write_to(dir, "savegame.json")
     }
 
+    pub fn write_to(&mut self, dir: &Path, file: &str) -> Result<(), String> {
+        self.version = SAVE_VERSION;
+        write_json(&dir.join(file), self)
+    }
+
+    #[cfg(test)]
     pub fn read(dir: &Path) -> Result<RunSave, String> {
-        let path = dir.join("savegame.json");
+        Self::read_from(dir, "savegame.json")
+    }
+
+    pub fn read_from(dir: &Path, file: &str) -> Result<RunSave, String> {
+        let path = dir.join(file);
         if !path.exists() {
             return Err("No save file yet. Pause during a run and pick Save Game.".into());
         }
@@ -226,11 +261,18 @@ impl RunSave {
             Some(v) => return Err(format!("That save is from a different version of the game (save v{v}, game v{SAVE_VERSION}).")),
             None => return Err("That save file is corrupted (no version number).".into()),
         }
-        let s: RunSave = serde_json::from_value(value).map_err(|_| "That save file is corrupted (bad fields).".to_string())?;
+        let mut s: RunSave = serde_json::from_value(value).map_err(|_| "That save file is corrupted (bad fields).".to_string())?;
         if s.tier == Tier::Nightmare && s.level < 16 {
             return Err("Nightmare was rebuilt in this update, so that old Nightmare save can't continue. Start a new one!".into());
         }
+        if s.tier == Tier::Story && s.level < 8 {
+            return Err("Story has its own levels now, so that old Story save can't continue. Start a new one!".into());
+        }
         let frames: u64 = s.inputs.iter().map(|&(_, n)| n as u64).sum();
+        // Nightmare runs saved before the boss existed have one slot fewer.
+        if s.tier == Tier::Nightmare && s.level_deaths.len() == 8 {
+            s.level_deaths.push(0);
+        }
         if !s.tier.levels().contains(&s.level)
             || s.level_deaths.len() != s.tier.levels().len()
             || !s.run_time.is_finite()
@@ -245,8 +287,13 @@ impl RunSave {
     /// Rebuild the world by replaying the attempt. `None` if it no longer lines up
     /// (for example, the level was edited since the save was made).
     pub fn replay(&self) -> Option<World> {
-        let mut w = World::new(self.level, self.attempt_deaths, self.tier, self.variant);
-        for &(bits, n) in &self.inputs {
+        Self::play(World::shuffled(self.level, self.attempt_deaths, self.tier, self.variant, self.shuffle), &self.inputs)
+            .filter(|w| (w.player.pos.x - self.player.0).abs() < 1.0 && (w.player.pos.y - self.player.1).abs() < 1.0)
+    }
+
+    /// Feed recorded inputs into `w`. `None` if the player doesn't survive them.
+    pub fn play(mut w: World, inputs: &[(u8, u32)]) -> Option<World> {
+        for &(bits, n) in inputs {
             for _ in 0..n {
                 if w.outcome != Outcome::Playing {
                     return None;
@@ -254,9 +301,7 @@ impl RunSave {
                 w.step(unpack(bits));
             }
         }
-        let p = w.player.pos;
-        let same = (p.x - self.player.0).abs() < 1.0 && (p.y - self.player.1).abs() < 1.0;
-        (same && w.outcome == Outcome::Playing).then_some(w)
+        (w.outcome == Outcome::Playing).then_some(w)
     }
 }
 

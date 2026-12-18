@@ -7,7 +7,7 @@ use crate::level::HazardLook;
 use crate::save::Profile;
 use crate::vfx::{self, VH, VW};
 use crate::level::{light_at, Variant};
-use crate::{achievements as ach, Game, PAUSE_ITEMS, PROFILE_ITEMS, TITLE_ITEMS};
+use crate::{achievements as ach, Game, PAUSE_ITEMS, PROFILE_ITEMS};
 
 pub fn ink(a: f32) -> Color {
     Color::new(0.88, 0.9, 0.94, a)
@@ -41,20 +41,20 @@ fn item(label: &str, y: f32, size: u16, selected: bool, color: Color) {
 }
 
 const HINTS: [&str; 8] = [
-    "hint: tap jump. don't hold it.",
-    "hint: when it comes at you, get on top of it.",
-    "hint: the sign is telling the truth.",
-    "hint: if left is wrong, try the other left.",
-    "hint: board the block while it's still falling.",
-    "hint: touch the door, then run home.",
-    "hint: jump just before the long spikes. trust the ceiling.",
-    "hint: when your deaths start shaking, stop walking.",
+    "hint: hold jump longer to jump higher.",
+    "hint: one step at a time.",
+    "hint: stop walking and let the rock land. then climb it.",
+    "hint: keep running. the floor is shy.",
+    "hint: stand on the elevator and wait.",
+    "hint: press left to go right. then it wears off.",
+    "hint: it only runs away once.",
+    "hint: the wall is slower than you. don't panic.",
 ];
 
 pub fn hud(g: &Game) {
     let grey = |a: f32| Color::new(0.78, 0.8, 0.84, a);
     let deaths = format!("DEATHS: {}", g.run.deaths);
-    let label = format!("{:02}  {}  [{}]", g.run.index + 1, g.world.level.name.to_uppercase(), g.run.tier.name());
+    let label = format!("{:02}  {}  [{}]", g.run.tier.slot(g.run.index) + 1, g.world.level.name.to_uppercase(), g.run.tier.name());
     draw_text(&label, 22.0, 54.0, 19.0, grey(0.35));
 
     let torn = g.world.level.moving_hazards.iter().find(|h| matches!(h.look, HazardLook::HudText(_)));
@@ -91,7 +91,7 @@ pub fn hud(g: &Game) {
         if (3.0..8.0).contains(&left) {
             left = 1.0 + (left - 3.0) * 0.4;
         }
-        let color = if left < 3.0 { Color::new(0.95, 0.45, 0.42, 0.9) } else { grey(0.6) };
+        let color = if left < 3.0 { Color::new(0.92, 0.94, 1.0, 0.95) } else { grey(0.6) };
         centered(&format!("{left:4.1}"), 42.0, 44, color);
     }
     if let Some((line, t)) = g.death_line.filter(|_| !g.world.level.extras.red_light || g.world.time < 1.8) {
@@ -117,34 +117,78 @@ pub fn hud(g: &Game) {
         }
         centered("Shadow of Doubt is not responding...", 270.0, 26, ink(0.75));
     }
+    if g.practice {
+        draw_text("practice", 22.0, 96.0, 17.0, grey(0.35));
+    }
+    if g.title_card > 0.0 && g.death_line.is_none() {
+        let t = crate::TITLE_CARD - g.title_card;
+        let a = (t / 0.35).min(1.0) * (g.title_card / 0.6).min(1.0);
+        let number = g.run.tier.slot(g.run.index) + 1;
+        centered(&format!("LEVEL {number}"), 150.0, 22, ink(0.4 * a));
+        centered(&g.world.level.name.to_uppercase(), 196.0, 54, ink(0.85 * a));
+        let w = 90.0 * (t / 0.8).min(1.0);
+        draw_rectangle(VW * 0.5 - w, 216.0, w * 2.0, 2.0, ink(0.3 * a));
+    }
     if g.profile.settings.narrator && g.narrator.left > 0.0 {
         subtitle(&g.narrator.text, g.narrator.left.min(0.4) / 0.4);
     }
     if g.run.variant == Variant::Learned {
-        draw_text("it learned", 22.0, 74.0, 17.0, Color::new(0.95, 0.55, 0.5, 0.6));
+        draw_text("it learned", 22.0, 74.0, 17.0, Color::new(0.62, 0.67, 0.75, 0.6));
     }
     if g.run.tier.rules().hints {
-        if let Some(h) = HINTS.get(g.run.index).filter(|_| g.run.variant == Variant::Original) {
+        if let Some(h) = HINTS.get(g.run.index.wrapping_sub(36)).filter(|_| g.run.variant == Variant::Original) {
             centered(h, VH - 34.0, 21, grey(0.5));
         }
     }
 }
 
-pub fn title(g: &Game) {
+/// A cliff edge, a ruined tower and one small figure looking out. Behind the title menu.
+fn title_scene(g: &Game) {
     let t = g.vfx.time;
+    g.vfx.halo(vec2(770.0, 120.0), 300.0, 0.16);
+    // ruins on the right
+    let ruin = [
+        vec2(700.0, 540.0), vec2(700.0, 438.0), vec2(716.0, 430.0), vec2(722.0, 396.0), vec2(738.0, 402.0),
+        vec2(748.0, 372.0), vec2(764.0, 380.0), vec2(772.0, 450.0), vec2(800.0, 458.0), vec2(804.0, 420.0),
+        vec2(826.0, 428.0), vec2(830.0, 470.0), vec2(960.0, 486.0), vec2(960.0, 540.0),
+    ];
+    fill(&ruin, vfx::FG);
+    // cliff on the left
+    let cliff = [
+        vec2(0.0, 540.0), vec2(0.0, 430.0), vec2(120.0, 426.0), vec2(214.0, 434.0), vec2(246.0, 452.0),
+        vec2(236.0, 478.0), vec2(262.0, 500.0), vec2(250.0, 540.0),
+    ];
+    fill(&cliff, vfx::FG);
+    // the watcher
+    let (x, y) = (198.0, 434.0);
+    draw_line(x - 3.0, y - 8.0, x - 3.0, y, 4.0, vfx::FG);
+    draw_line(x + 3.0, y - 8.0, x + 3.0, y, 4.0, vfx::FG);
+    draw_circle(x, y - 13.0, 7.0, vfx::FG);
+    draw_circle(x + 1.0, y - 26.0, 9.5, vfx::FG);
+    let blink = if t % 4.3 < 0.12 { 0.0 } else { 1.0 };
+    for dx in [-2.4, 4.4] {
+        g.vfx.halo(vec2(x + dx + 2.0, y - 26.5), 8.0, 0.35 * blink);
+        draw_circle(x + dx + 2.0, y - 26.5, 2.1, Color::new(1.0, 1.0, 1.0, blink));
+    }
+    // scarf in the wind
+    for i in 1..8 {
+        let k = i as f32;
+        draw_circle(x - 6.0 - k * 4.0, y - 22.0 + (t * 2.0 + k * 0.6).sin() * 2.5 + k * 0.4, 2.6 - k * 0.22, vfx::FG);
+    }
+}
+
+pub fn title(g: &Game) {
+    title_scene(g);
     centered("SHADOW OF DOUBT", 165.0, 92, ink(0.92));
     centered("everything here is exactly what it looks like", 210.0, 24, ink(0.3));
-    let blink = if (t % 3.7) < 0.12 { 0.0 } else { 1.0 };
-    let c = vec2(VW * 0.5, 262.0);
-    draw_circle(c.x, c.y, 25.0, vfx::FG);
-    for x in [-9.0, 9.0] {
-        draw_circle(c.x + x + (t * 0.7).sin() * 3.0, c.y - 2.0, 5.0, ink(blink));
-    }
-    for (i, label) in TITLE_ITEMS.iter().enumerate() {
+    let items = g.title_items();
+    let (top, step) = if items.len() > 6 { (290.0, 28.0) } else { (300.0, 30.0) };
+    for (i, label) in items.iter().enumerate() {
         let on = i == g.cursor;
-        item(label, 322.0 + i as f32 * 28.0, 28, on, ink(if on { 0.95 } else { 0.4 }));
+        item(label, top + i as f32 * step, 28, on, ink(if on { 0.95 } else { 0.4 }));
     }
-    centered("made by  github.com/BenedictRP", 494.0, 22, ink(0.5));
+    draw_text("made by  github.com/BenedictRP", 22.0, 522.0, 20.0, ink(0.45));
+    right_aligned("(c) 2026 Benedict Stephen C. Elevazo. All rights reserved.", 536.0, 14, ink(0.2));
     centered("UP/DOWN choose     ENTER select     M mute", 520.0, 18, ink(0.22));
 }
 
@@ -182,7 +226,7 @@ pub fn difficulty(g: &Game) {
     let time = g.vfx.time;
     centered("HOW MUCH DO YOU TRUST YOURSELF?", 78.0, 42, ink(0.85));
 
-    let (w, gap, h, ground) = (84.0, 42.0, 210.0, 356.0);
+    let (w, gap, h, ground) = (84.0, 42.0, 165.0, 356.0);
     let n = Tier::ALL.len();
     let x0 = (VW - (w * n as f32 + gap * (n - 1) as f32)) * 0.5;
     let step = w + gap;
@@ -226,12 +270,24 @@ pub fn difficulty(g: &Game) {
         if open {
             draw_circle(x + w * (1.0 - 0.78 * amount) - 8.0 + 4.0 * amount, ground - h * 0.38, 2.2, ink(0.35));
         } else {
-            for (y1, y2) in [(ground - 140.0, ground - 76.0), (ground - 76.0, ground - 140.0)] {
+            for (y1, y2) in [(ground - 118.0, ground - 58.0), (ground - 58.0, ground - 118.0)] {
                 draw_line(x - 5.0, y1, x + w + 5.0, y2, 13.0, vfx::MID);
                 for (nx, ny) in [(x + 5.0, y1 + (y2 - y1) * 0.1), (x + w - 5.0, y1 + (y2 - y1) * 0.9)] {
                     draw_circle(nx, ny, 2.0, ink(0.28));
                 }
             }
+            // A padlock where the planks cross.
+            let (lx, ly) = (cx, ground - 96.0);
+            let tone = ink(0.5 + 0.35 * lift);
+            let shackle = (0..=10).map(|k| {
+                let a = std::f32::consts::PI * (1.0 + k as f32 / 10.0);
+                vec2(lx + a.cos() * 9.0, ly - 6.0 + a.sin() * 11.0)
+            }).collect::<Vec<_>>();
+            stroke(&shackle, 3.0, tone);
+            draw_rectangle(lx - 14.0, ly - 6.0, 28.0, 24.0, Color::new(0.03, 0.035, 0.045, 1.0));
+            draw_rectangle_lines(lx - 14.0, ly - 6.0, 28.0, 24.0, 2.0, tone);
+            draw_circle(lx, ly + 3.0, 3.0, tone);
+            draw_rectangle(lx - 1.5, ly + 4.0, 3.0, 7.0, tone);
         }
 
         if g.profile.cleared.contains(&tier) {
@@ -272,10 +328,10 @@ pub fn difficulty(g: &Game) {
     let tier = Tier::ALL[g.cursor];
     let open = g.profile.unlocked(tier);
     centered(tier.name(), 473.0, 34, ink(if open { 0.92 } else { 0.45 }));
-    let blurb = if open { tier.blurb() } else { "Locked. Clear Hard to find out." };
+    let blurb = if open { tier.blurb() } else { &format!("Locked. Clear {} to find out.", tier.requires().map_or("the last door", |t| t.name())) };
     let natural = measure_text(blurb, None, 21, 1.0).width;
     centered(blurb, 499.0, (21.0 * (900.0 / natural).min(1.0)) as u16, ink(0.5));
-    let hint = "LEFT/RIGHT choose     ENTER start     ESC back";
+    let hint = "ENTER start     L levels     ESC back";
     if open {
         let best = g.profile.bests.get(&Profile::run_key(tier)).map_or("no record yet".to_string(), |&b| format!("best run  {}", clock(b)));
         centered(&format!("{} levels   ·   {best}   ·   {hint}", tier.levels().len()), 527.0, 15, ink(0.22));
@@ -295,7 +351,7 @@ pub fn pause(g: &Game) {
     for (i, label) in PAUSE_ITEMS.iter().enumerate() {
         let on = i == g.cursor;
         let (text, color) = if g.confirm == Some(i) {
-            (format!("{label}? press again"), Color::new(0.95, 0.55, 0.5, 0.95))
+            (format!("{label}? press again"), Color::new(0.82, 0.86, 0.93, 0.95))
         } else {
             (label.to_string(), ink(if on { 0.95 } else { 0.4 }))
         };
@@ -331,15 +387,22 @@ pub fn settings(g: &Game) {
     }
     let mute = if s.muted { "Mute: ON" } else { "Mute: OFF" };
     let tone = |i: usize| ink(if g.cursor == i { 0.95 } else { 0.4 });
-    item(mute, 382.0, 32, g.cursor == 3, tone(3));
-    item(if s.narrator { "Narrator: ON" } else { "Narrator: OFF" }, 426.0, 32, g.cursor == 4, tone(4));
-    item("Back", 476.0, 32, g.cursor == 5, tone(5));
+    item(mute, 358.0, 32, g.cursor == 3, tone(3));
+    item(if s.narrator { "Narrator: ON" } else { "Narrator: OFF" }, 398.0, 32, g.cursor == 4, tone(4));
+    item(if s.shake { "Screen Shake: ON" } else { "Screen Shake: OFF" }, 438.0, 32, g.cursor == 5, tone(5));
+    item("Back", 482.0, 32, g.cursor == 6, tone(6));
     centered("LEFT/RIGHT adjust     ESC back", 520.0, 18, ink(0.22));
 }
 
 pub fn summary(g: &Game) {
     let Some(s) = &g.summary else { return };
     let run = &g.run;
+    // A poster frame behind the result.
+    let (px, py, pw, ph) = (110.0, 34.0, VW - 220.0, 400.0);
+    draw_rectangle(px, py, pw, ph, Color::new(0.015, 0.017, 0.024, 0.82));
+    draw_rectangle_lines(px, py, pw, ph, 1.5, ink(0.14));
+    draw_rectangle_lines(px + 7.0, py + 7.0, pw - 14.0, ph - 14.0, 1.0, ink(0.08));
+    g.vfx.halo(vec2(VW * 0.5, 130.0), 300.0, 0.18);
     centered(&format!("{} CLEARED", run.tier.name()), 66.0, 30, ink(0.4));
     centered(s.rank, 132.0, 68, ink(0.95));
     centered(s.roast, 176.0, 28, ink(0.6));
@@ -359,7 +422,14 @@ pub fn summary(g: &Game) {
     }
     centered(s.pace, 404.0, 25, ink(0.55));
     if s.age > 1.2 {
-        centered("SPACE continue     C save result card", 516.0, 24, ink(0.4 + 0.3 * (g.vfx.time * 2.2).sin()));
+        let next = g.next_tier();
+        let go_on = next.map(|t| format!("Continue to {}", t.name()));
+        let labels: Vec<&str> = go_on.as_deref().into_iter().chain(["Main Menu"]).collect();
+        for (i, label) in labels.iter().enumerate() {
+            let on = i == g.cursor;
+            item(label, 456.0 + i as f32 * 33.0, 29, on, ink(if on { 0.95 } else { 0.4 }));
+        }
+        centered("ENTER select     C save result card", 524.0, 17, ink(0.25));
     }
 }
 
@@ -369,7 +439,7 @@ pub fn message(g: &Game) {
     let m = measure_text(text, None, 21, 1.0);
     let (x, y) = ((VW - m.width) * 0.5, VH - 8.0);
     draw_rectangle(x - 12.0, y - 19.0, m.width + 24.0, 25.0, Color::new(0.0, 0.0, 0.0, 0.75 * a));
-    let c = if *ok { Color::new(0.72, 0.9, 0.76, a) } else { Color::new(0.97, 0.58, 0.54, a) };
+    let c = if *ok { Color::new(0.7, 0.78, 0.85, a) } else { Color::new(0.78, 0.7, 0.74, a) };
     draw_text(text, x, y, 21.0, c);
 }
 
@@ -388,7 +458,7 @@ fn subtitle(text: &str, a: f32) {
         let y = VH - 66.0 - (lines.len() - 1 - i) as f32 * 26.0;
         let m = measure_text(line, None, 23, 1.0);
         draw_rectangle((VW - m.width) * 0.5 - 10.0, y - 19.0, m.width + 20.0, 26.0, Color::new(0.0, 0.0, 0.0, 0.6 * a));
-        centered(line, y, 23, Color::new(0.93, 0.88, 0.7, 0.95 * a));
+        centered(line, y, 23, Color::new(0.82, 0.86, 0.93, 0.95 * a));
     }
 }
 
@@ -431,12 +501,12 @@ pub fn unlocked(g: &Game) {
     let m = measure_text(&text, None, 23, 1.0);
     let x = (VW - m.width) * 0.5;
     draw_rectangle(x - 16.0, 104.0, m.width + 32.0, 34.0, Color::new(0.0, 0.0, 0.0, 0.8 * a));
-    draw_rectangle_lines(x - 16.0, 104.0, m.width + 32.0, 34.0, 2.0, Color::new(0.93, 0.82, 0.5, 0.8 * a));
-    draw_text(&text, x, 128.0, 23.0, Color::new(0.93, 0.82, 0.5, a));
+    draw_rectangle_lines(x - 16.0, 104.0, m.width + 32.0, 34.0, 2.0, Color::new(0.45, 0.5, 0.58, 0.7 * a));
+    draw_text(&text, x, 128.0, 23.0, Color::new(0.62, 0.67, 0.75, a));
 }
 
 pub fn profile(g: &Game) {
-    centered("PROFILE", 112.0, 66, ink(0.92));
+    centered("PROFILE", 118.0, 72, ink(0.92));
     let (label, shade) = match &g.typing {
         Some(t) => {
             let caret = if g.vfx.time % 1.0 < 0.5 { "_" } else { " " };
@@ -450,21 +520,147 @@ pub fn profile(g: &Game) {
     centered(&stats, 224.0, 21, ink(0.35));
     for (i, label) in PROFILE_ITEMS.iter().enumerate() {
         let on = i == g.cursor;
-        item(label, 302.0 + i as f32 * 46.0, 34, on, ink(if on { 0.95 } else { 0.4 }));
+        let off = !crate::PROGRESS_TRANSFER && (i == 1 || i == 2);
+        let shade = match (off, on) {
+            (true, true) => 0.35,
+            (true, false) => 0.16,
+            (false, true) => 0.95,
+            (false, false) => 0.4,
+        };
+        let y = 302.0 + i as f32 * 46.0;
+        item(label, y, 34, on, ink(shade));
+        if off {
+            let half = measure_text(label, None, 34, 1.0).width * 0.5;
+            draw_text("soon", VW * 0.5 + half + 14.0, y - 2.0, 17.0, ink(0.3));
+        }
     }
     centered("ENTER select     ESC back", 520.0, 18, ink(0.22));
 }
 
+fn fit(text: &str, max_w: f32, size: f32) -> f32 {
+    let w = measure_text(text, None, size as u16, 1.0).width;
+    if w > max_w { (size * max_w / w).floor().max(9.0) } else { size }
+}
+
 pub fn achievements(g: &Game) {
     let have = ach::ALL.iter().filter(|d| g.profile.achievements.iter().any(|a| a == d.id)).count();
-    centered(&format!("ACHIEVEMENTS   {have}/{}", ach::ALL.len()), 66.0, 48, ink(0.92));
+    centered(&format!("ACHIEVEMENTS   {have}/{}", ach::ALL.len()), 56.0, 42, ink(0.92));
+    let (cols, w, h, gap) = (2usize, 430.0, 38.0, 5.0);
+    let x0 = (VW - (cols as f32 * w + 12.0)) * 0.5;
     for (i, d) in ach::ALL.iter().enumerate() {
         let got = g.profile.achievements.iter().any(|a| a == d.id);
-        let x = if i < 10 { 62.0 } else { 508.0 };
-        let y = 122.0 + (i % 10) as f32 * 39.0;
-        let color = if got { Color::new(0.93, 0.82, 0.5, 0.95) } else { ink(0.25) };
-        draw_text(if got { d.name } else { "???" }, x, y, 24.0, color);
-        draw_text(d.how, x, y + 16.0, 17.0, ink(if got { 0.55 } else { 0.28 }));
+                let y = 92.0 + (i % 10) as f32 * (h + gap);
+        let x = if i < 10 { x0 } else { x0 + w + 12.0 };
+        draw_rectangle(x, y, w, h, Color::new(0.02, 0.022, 0.03, if got { 0.9 } else { 0.55 }));
+        draw_rectangle_lines(x, y, w, h, 1.5, if got { Color::new(0.45, 0.5, 0.58, 0.8) } else { ink(0.10) });
+        let (ix, iy) = (x + 20.0, y + h * 0.5);
+        let diamond = [vec2(ix, iy - 9.0), vec2(ix + 8.0, iy), vec2(ix, iy + 9.0), vec2(ix - 8.0, iy)];
+        if got {
+            g.vfx.halo(vec2(ix, iy), 34.0, 0.3);
+            fill(&diamond, Color::new(0.66, 0.7, 0.78, 0.95));
+        } else {
+            stroke(&diamond, 1.5, ink(0.2));
+        }
+        let name = if got { d.name } else { "???" };
+        let tw = w - 50.0;
+        draw_text(name, x + 38.0, y + 17.0, fit(name, tw, 20.0), if got { Color::new(0.66, 0.7, 0.78, 0.95) } else { ink(0.25) });
+        draw_text(d.how, x + 38.0, y + 32.0, fit(d.how, tw, 16.0), ink(if got { 0.55 } else { 0.26 }));
     }
-    centered("ESC back", 524.0, 18, ink(0.22));
+    centered("ESC back", 534.0, 16, ink(0.22));
+}
+
+const ENDING: [&str; 8] = [
+    "Oh. You finished.",
+    "I didn't write anything for this part, {}.",
+    "Nobody was supposed to get here.",
+    "Can I admit something?",
+    "The traps were never automatic.",
+    "I was placing them by hand. Every spike. While you were running.",
+    "I just didn't want you to reach the door, {}.",
+    "Because then you leave.",
+];
+const NIGHTMARE_END: [&str; 6] = [
+    "...You got past me, {}.",
+    "I wasn't going to let you.",
+    "Then I watched you jump it. Every time.",
+    "I don't know what that makes you.",
+    "Persistent, I suppose.",
+    "Go on. The next ones are worse. I'm told.",
+];
+
+fn lines(tier: Tier) -> &'static [&'static str] {
+    if tier == Tier::Nightmare { &NIGHTMARE_END } else { &ENDING }
+}
+
+const LINE_TIME: f32 = 3.6;
+
+/// Time to jump to when the player presses Space, or `None` once the scene is over.
+pub fn ending_skip(t: f32, tier: Tier) -> Option<f32> {
+    let line = (t / LINE_TIME) as usize;
+    (line < lines(tier).len()).then(|| (line + 1) as f32 * LINE_TIME)
+}
+
+pub fn ending(g: &Game) {
+    let t = g.ending_t;
+    draw_rectangle(0.0, 0.0, VW, VH, Color::new(0.0, 0.0, 0.0, 0.72));
+    let line = (t / LINE_TIME) as usize;
+    let c = vec2(VW * 0.5, 190.0);
+    let open = (t / 2.0).min(1.0) * if g.vfx.time % 4.1 < 0.13 { 0.1 } else { 1.0 };
+    for x in [-62.0, 62.0] {
+        g.vfx.halo(c + vec2(x, 0.0), 120.0, 0.3);
+        draw_ellipse(c.x + x, c.y, 26.0, 26.0 * open, 0.0, ink(0.95));
+    }
+    if let Some(text) = lines(g.run.tier).get(line) {
+        let name = if g.profile.player_name.is_empty() { "friend" } else { &g.profile.player_name };
+        let full = text.replace("{}", name);
+        let shown: String = full.chars().take(((t % LINE_TIME) * 38.0) as usize).collect();
+        let natural = measure_text(&full, None, 32, 1.0).width;
+        let size = (32.0 * (880.0 / natural).min(1.0)) as u16;
+        let m = measure_text(&full, None, size, 1.0);
+        draw_text(&shown, (VW - m.width) * 0.5, 350.0, size as f32, ink(0.9));
+    } else {
+        if g.run.tier == Tier::Nightmare {
+            centered("NIGHTMARE OVER", 352.0, 72, ink(0.95));
+        } else {
+            centered("THE END", 352.0, 84, ink(0.95));
+            centered("(for now.)", 396.0, 26, ink(0.4));
+        }
+    }
+    centered("SPACE", 516.0, 17, ink(0.22));
+}
+
+pub fn levels(g: &Game) {
+    let tier = g.pick_from;
+    let range = tier.levels();
+    centered(tier.name(), 86.0, 50, ink(0.88));
+    centered("replay any level you've beaten", 116.0, 20, ink(0.35));
+    let n = range.len();
+    let per_row = if n > 6 { 4 } else { 3 };
+    let rows = n.div_ceil(per_row);
+    let (w, h, gap) = (200.0, 112.0, 18.0);
+    let top = 160.0 + if rows == 1 { 60.0 } else { 0.0 };
+    for (k, &index) in range.iter().enumerate() {
+        let (row, col) = (k / per_row, k % per_row);
+        let in_row = per_row.min(n - row * per_row) as f32;
+        let x = (VW - (in_row * w + (in_row - 1.0) * gap)) * 0.5 + col as f32 * (w + gap);
+        let y = top + row as f32 * (h + gap);
+        let on = k == g.cursor;
+        let open = g.can_practice(tier, index);
+        if on {
+            g.vfx.halo(vec2(x + w * 0.5, y + h * 0.5), 180.0, 0.22);
+        }
+        draw_rectangle(x, y, w, h, Color::new(0.02, 0.022, 0.03, if on { 0.92 } else { 0.7 }));
+        draw_rectangle_lines(x, y, w, h, 2.0, ink(if on { 0.65 } else { 0.12 }));
+        let cx = x + w * 0.5;
+        let shade = match (open, on) {
+            (true, true) => 0.95,
+            (true, false) => 0.5,
+            _ => 0.18,
+        };
+        centered_at(&format!("{:02}", k + 1), cx, y + 52.0, 48, ink(shade));
+        let name = if open { crate::level::World::new(index, 0, tier, Variant::Original).level.name.to_uppercase() } else { "? ? ?".to_string() };
+        let natural = measure_text(&name, None, 18, 1.0).width;
+        centered_at(&name, cx, y + 86.0, (18.0 * ((w - 20.0) / natural).min(1.0)) as u16, ink(shade * 0.75));
+    }
+    centered("ARROWS choose     ENTER play     ESC back", 522.0, 16, ink(0.25));
 }

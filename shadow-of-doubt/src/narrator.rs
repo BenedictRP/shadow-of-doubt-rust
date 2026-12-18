@@ -17,7 +17,7 @@ fn pick<'a>(lines: &[&'a str]) -> &'a str {
 }
 
 /// Opening line per level. `{}` is the player's name.
-const OPENERS: [&str; 36] = [
+const OPENERS: [&str; 45] = [
     "Welcome, {}. It's a gap. You've seen a gap before.",
     "Three platforms. Very normal. I counted them myself.",
     "Read the sign, {}. I worked hard on that sign.",
@@ -54,6 +54,15 @@ const OPENERS: [&str; 36] = [
     "I wrote you some encouraging messages. They're coming now.",
     "Whose hands are those, {}? Not yours.",
     "Getting there is easy, {}. I'd think about getting back.",
+    "Good morning, {}. I made this one nice.",
+    "Just some rocks, {}. Decorative.",
+    "I'll warn you about this one. Character growth.",
+    "I built the floor myself. On a budget.",
+    "A real elevator, {}. I checked twice.",
+    "This one wasn't my idea.",
+    "The door's a bit anxious around new people.",
+    "Last one, {}. Then bed.",
+    "No more employees, {}. I'll do this one myself.",
 ];
 
 impl Narrator {

@@ -63,10 +63,16 @@ pub struct Vfx {
     grain: Vec<Texture2D>,
     dust: Vec<Dust>,
     splats: Vec<Splat>,
+    /// Dust kicked up by jumps and landings: position, velocity, life left.
+    puffs: Vec<(Vec2, Vec2, f32)>,
     scarf: Vec<Vec2>,
     eye: Vec2,
     pub shake: f32,
     pub time: f32,
+    /// Faint colour wash for the current difficulty.
+    pub tint: Color,
+    /// Counts down from 1 after a checkpoint is touched.
+    pub cp_flash: f32,
 }
 
 impl Vfx {
@@ -96,14 +102,25 @@ impl Vfx {
             grain,
             dust,
             splats: Vec::new(),
+            puffs: Vec::new(),
             scarf: vec![Vec2::ZERO; 9],
             eye: Vec2::ZERO,
             shake: 0.0,
+            tint: Color::new(0.0, 0.0, 0.0, 0.0),
+            cp_flash: 0.0,
             time: 0.0,
         }
     }
 
+    pub fn puff(&mut self, at: Vec2, n: usize, spread: f32, gravity_dir: f32) {
+        for _ in 0..n {
+            let v = vec2(gen_range(-spread, spread), gen_range(-55.0, -10.0) * gravity_dir);
+            self.puffs.push((at, v, gen_range(0.25, 0.55)));
+        }
+    }
+
     pub fn reset_player(&mut self, w: &World) {
+        self.puffs.clear();
         let c = w.player.center();
         self.scarf.iter_mut().for_each(|p| *p = c);
         self.eye = Vec2::ZERO;
@@ -125,6 +142,13 @@ impl Vfx {
     pub fn update(&mut self, dt: f32, w: Option<&World>) {
         self.time += dt;
         self.shake = (self.shake - dt).max(0.0);
+        self.cp_flash = (self.cp_flash - dt * 1.2).max(0.0);
+        for (p, v, life) in &mut self.puffs {
+            *p += *v * dt;
+            *v *= (-4.0 * dt).exp();
+            *life -= dt;
+        }
+        self.puffs.retain(|p| p.2 > 0.0);
         for d in &mut self.dust {
             d.pos += (d.vel + vec2((self.time + d.phase).sin() * 9.0, 0.0)) * dt;
             d.pos.x = d.pos.x.rem_euclid(VW);
@@ -174,6 +198,7 @@ impl Vfx {
 
     /// Fog, parallax ruins and dust. Drawn in screen (virtual) space.
     pub fn background(&self, cam_x: f32) {
+        draw_rectangle(0.0, 0.0, VW, VH, self.tint);
         draw_rectangle(0.0, 0.0, VW, VH, DEEP);
         draw_texture_ex(
             &self.glow,
@@ -223,6 +248,23 @@ impl Vfx {
             }
         }
 
+        // Banks of mist sliding past at different speeds and depths.
+        for i in 0..5 {
+            let f = i as f32;
+            let w = 620.0 + 90.0 * f;
+            let span = VW + w;
+            let x = (self.time * (6.0 + 3.0 * f) + f * 331.0 - cam_x * (0.18 + 0.07 * f)).rem_euclid(span) - w;
+            let y = 250.0 + 40.0 * f + (self.time * 0.2 + f).sin() * 14.0;
+            let a = 0.10 + 0.05 * ((self.time * 0.15 + f * 2.0).sin() + 1.0);
+            draw_texture_ex(
+                &self.glow,
+                x,
+                y,
+                alpha(FOG, a),
+                DrawTextureParams { dest_size: Some(vec2(w, 130.0 + 18.0 * f)), ..Default::default() },
+            );
+        }
+
         for d in &self.dust {
             let x = (d.pos.x - cam_x * d.depth).rem_euclid(VW);
             let a = 0.10 + 0.12 * (self.time * 0.8 + d.phase).sin().abs();
@@ -230,10 +272,80 @@ impl Vfx {
         }
     }
 
+    /// The Narrator, in person: two eyes in the dark, and whatever he's about to drop.
+    fn boss(&self, b: &crate::boss::Boss, player: Vec2) {
+        use crate::boss::*;
+        for d in &b.drops {
+            if d.t < 0.0 {
+                continue;
+            }
+            let k = (d.t / WARN).min(1.0);
+            if d.t < WARN + FALL {
+                let a = 0.07 + 0.13 * k + 0.05 * (self.time * 18.0).sin() * k;
+                draw_rectangle(d.x - W * 0.5, -200.0, W, 620.0, Color::new(0.8, 0.83, 0.9, a * 0.8));
+                let half = W * 0.5 * (0.35 + 0.65 * k);
+                draw_rectangle(d.x - half, 414.0, half * 2.0, 6.0, Color::new(0.85, 0.88, 0.95, 0.5 + 0.4 * k));
+            }
+            if d.t > WARN {
+                let r = d.rect();
+                let fade = 1.0 - ((d.t - WARN - FALL) / LINGER).clamp(0.0, 1.0) * 0.5;
+                let body = Color::new(0.015, 0.015, 0.02, fade);
+                draw_rectangle(r.x, r.y, r.w, r.h - 14.0, body);
+                for i in 0..3 {
+                    let x = r.x + i as f32 * r.w / 3.0;
+                    draw_triangle(vec2(x, r.bottom() - 14.0), vec2(x + r.w / 3.0, r.bottom() - 14.0), vec2(x + r.w / 6.0, r.bottom()), body);
+                }
+                draw_rectangle_lines(r.x, r.y, r.w, r.h - 14.0, 2.0, Color::new(0.75, 0.77, 0.8, 0.45 * fade));
+            }
+        }
+        if b.awake <= 0.0 {
+            return;
+        }
+        let close = (1.0 - b.beaten / 1.2).clamp(0.0, 1.0);
+        let open = (b.awake / 1.0).min(1.0) * close;
+        if open <= 0.01 {
+            return;
+        }
+        let glare = b.drops.iter().any(|d| d.t > 0.0 && d.t < WARN + FALL);
+        let at = vec2(player.x + 190.0, 135.0 + (self.time * 1.3).sin() * 9.0);
+        self.halo(at, 330.0, 0.16 * open);
+        for side in [-1.0f32, 1.0] {
+            let c = at + vec2(side * 112.0, 0.0);
+            let (ew, eh) = (82.0, 40.0 * open);
+            draw_ellipse(c.x, c.y, ew, eh, 0.0, Color::new(0.80, 0.82, 0.86, 0.78 * open));
+            let look = (player - c).normalize_or_zero();
+            let p = c + vec2(look.x * 38.0, look.y * 15.0 * open);
+            let iris = if glare { Color::new(0.55, 0.58, 0.66, 0.95) } else { Color::new(0.20, 0.21, 0.25, 0.95) };
+            draw_ellipse(p.x, p.y, 27.0, 27.0f32.min(eh), 0.0, iris);
+            draw_ellipse(p.x, p.y, 9.0, 24.0f32.min(eh), 0.0, BLACK);
+            // Heavy brows, angled in.
+            let (inner, outer) = (c + vec2(-side * 84.0, -eh - 12.0), c + vec2(side * 90.0, -eh - 42.0));
+            draw_line(inner.x, inner.y, outer.x, outer.y, 9.0, Color::new(0.01, 0.01, 0.015, open));
+        }
+    }
+
     /// The level itself. Drawn in world space.
     pub fn world(&self, w: &World, alive: bool) {
         let l = &w.level;
+        for (p, _, life) in &self.puffs {
+            draw_circle(p.x, p.y, 1.5 + life * 6.0, Color::new(0.62, 0.65, 0.71, life * 0.9));
+        }
+        if let Some(cx) = w.checkpoint {
+            let lit = if w.checkpoint_hit { 1.0 } else { 0.35 };
+            let breathe = if w.checkpoint_hit { 1.0 + 0.12 * (self.time * 2.4).sin() } else { 1.0 };
+            self.halo(vec2(cx + 14.0, 372.0), 130.0 * breathe + 90.0 * self.cp_flash, 0.38 * lit + 0.3 * self.cp_flash);
+            if self.cp_flash > 0.0 {
+                let r = 20.0 + (1.0 - self.cp_flash) * 120.0;
+                draw_circle_lines(cx + 14.0, 372.0, r, 2.0, Color::new(0.82, 0.85, 0.9, self.cp_flash * 0.8));
+            }
+            draw_rectangle(cx, 342.0, 4.0, 78.0, FG);
+            let wave = (self.time * 3.0).sin() * 3.0;
+            draw_triangle(vec2(cx + 4.0, 345.0), vec2(cx + 42.0, 358.0 + wave), vec2(cx + 4.0, 373.0), Color::new(0.82, 0.85, 0.9, lit));
+        }
         let pc = w.player.center();
+        if let Some(b) = &l.extras.boss {
+            self.boss(b, pc);
+        }
 
         let door_c = l.door.rect.center();
         let pulse = 1.0 + (self.time * 2.0).sin() * 0.05;
@@ -441,9 +553,21 @@ impl Vfx {
         let look = vec2(self.eye.x, self.eye.y) + jitter;
         for side in [-3.4, 3.4] {
             let e = head + vec2(side, -0.5 * g) + look;
-            self.halo(e, 8.0, 0.35 * glow);
+            self.halo(e, 13.0, 0.5 * glow);
             draw_circle(e.x, e.y, 2.1, Color::new(1.0, 1.0, 1.0, glow));
         }
+    }
+
+    /// The edges close in, like a heartbeat. `k` is 0..1.
+    pub fn dread(&self, k: f32) {
+        let beat = (self.time * (1.6 + 1.6 * k) * std::f32::consts::TAU).sin().max(0.0).powi(3);
+        draw_texture_ex(
+            &self.vignette,
+            0.0,
+            0.0,
+            Color::new(0.0, 0.0, 0.0, (0.25 + 0.5 * beat) * k),
+            DrawTextureParams { dest_size: Some(vec2(VW, VH)), ..Default::default() },
+        );
     }
 
     /// Vignette and film grain, over everything. Screen (virtual) space.
@@ -482,7 +606,11 @@ fn spike_row(r: Rect, dir: Dir, c: Color) {
     let (base, tip) = if dir == Dir::Down { (r.y, r.bottom()) } else { (r.bottom(), r.y) };
     for i in 0..n as i32 {
         let x = r.x + i as f32 * step;
-        draw_triangle(vec2(x, base), vec2(x + step, base), vec2(x + step * 0.5, tip), c);
+        let (a, b, t) = (vec2(x, base), vec2(x + step, base), vec2(x + step * 0.5, tip));
+        draw_triangle(a, b, t, c);
+        let edge = Color::new(0.66, 0.69, 0.76, 0.5);
+        draw_line(a.x, a.y, t.x, t.y, 1.2, edge);
+        draw_line(b.x, b.y, t.x, t.y, 1.2, edge);
     }
 }
 
